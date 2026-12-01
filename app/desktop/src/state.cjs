@@ -559,14 +559,30 @@ async function matchBids(loreHome, board) {
   return records(await lore(loreHome, ["bids", "match"], JSON.stringify(board)), "bid matches");
 }
 
+/** Staged drafts live in one file per loreHome, so writes wait their turn instead of clobbering each other. @type {Map<string, Promise<unknown>>} */
+const draftTurns = new Map();
+
+/** @template T @param {string} loreHome @param {() => Promise<T>} work @returns {Promise<T>} */
+function serializeDrafts(loreHome, work) {
+  const key = resolve(loreHome);
+  const prev = draftTurns.get(key) ?? Promise.resolve();
+  const next = prev.then(work);
+  const settled = next.catch(() => undefined);
+  draftTurns.set(key, settled);
+  void settled.finally(() => { if (draftTurns.get(key) === settled) draftTurns.delete(key); });
+  return next;
+}
+
 /** Stage a bid's answer beside the drafts already waiting, replacing an earlier answer to the same bid. The app, not
  * the model, says which memories it draws on and which bid it answers. @param {string} loreHome @param {BidMatch} match
  * @param {BidDraft} words */
 async function stageBidAnswer(loreHome, match, words) {
-  const topic = match.bid.market && match.bid.market !== "unsorted" ? match.bid.market : "answers";
-  const answer = { ...words, kind: "claim", topic, provenance: match.memories.map((memory) => memory.id), bid: match.bid.id };
-  const waiting = (await candidates(loreHome)).filter((draft) => draft.bid !== match.bid.id);
-  await lore(loreHome, ["publication", "draft", "-"], JSON.stringify([...waiting, answer]));
+  return serializeDrafts(loreHome, async () => {
+    const topic = match.bid.market && match.bid.market !== "unsorted" ? match.bid.market : "answers";
+    const answer = { ...words, kind: "claim", topic, provenance: match.memories.map((memory) => memory.id), bid: match.bid.id };
+    const waiting = (await candidates(loreHome)).filter((draft) => draft.bid !== match.bid.id);
+    await lore(loreHome, ["publication", "draft", "-"], JSON.stringify([...waiting, answer]));
+  });
 }
 
 /** @param {string} loreHome @param {unknown} id @returns {Promise<Memory>} */
@@ -732,7 +748,7 @@ async function candidates(loreHome) {
 
 /** @param {string} loreHome @param {PublicationCandidate} original @param {PublicationCandidate} candidate @param {boolean} approve */
 async function decide(loreHome, original, candidate, approve) {
-  await lore(loreHome, ["publication", "decide"], JSON.stringify({ original, candidate, approve }));
+  await serializeDrafts(loreHome, () => lore(loreHome, ["publication", "decide"], JSON.stringify({ original, candidate, approve })));
 }
 
 /** @param {string} loreHome @returns {Promise<ExtrasCandidate[]>} */

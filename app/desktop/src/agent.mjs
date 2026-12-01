@@ -164,6 +164,14 @@ title states the answer; teaser restates the question as what the piece answers,
 content is the full answer; useful_if and not_useful_if are one short line each, under 200 characters.`;
 const BID_FIELDS = ["title", "teaser", "content", "useful_if", "not_useful_if"];
 
+class SignInExpiredError extends Error {
+  /** @param {string} providerId */
+  constructor(providerId) {
+    super(`Your ${SIGN_INS[providerId] ?? "AI"} sign-in expired. Sign in again to keep going.`);
+    this.providerId = providerId;
+  }
+}
+
 /** The words of a bid's answer, drafted from `memories` alone, or null when the model gave nothing usable.
  * @param {import("@earendil-works/pi-coding-agent").ModelRuntime} models @param {BidMatch} match @param {Memory[]} memories
  * @returns {Promise<BidDraft | null>} */
@@ -176,8 +184,13 @@ export async function draftBidAnswer(models, match, memories) {
     systemPrompt: BID_SYSTEM,
     messages: [{ role: "user", content: JSON.stringify(data), timestamp: Date.now() }]
   }, { maxTokens: 2000, signal: AbortSignal.timeout(120_000) });
-  const block = reply.content.find((item) => item.type === "text");
-  const text = block?.type === "text" ? block.text : "";
+  if (reply.stopReason === "error" || reply.stopReason === "aborted") {
+    if (reply.errorMessage) console.error(reply.errorMessage);
+    const expired = reply.errorMessage?.match(SIGN_IN_EXPIRED)?.[1];
+    if (expired) throw new SignInExpiredError(expired);
+    throw new Error(NO_ANSWER);
+  }
+  const text = spoken(reply.content);
   try {
     const value = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
     if (!BID_FIELDS.every((field) => typeof value?.[field] === "string") || !value.title.trim() || !value.teaser.trim() || !value.content.trim()) return null;
@@ -784,8 +797,16 @@ export class LoreAgent {
   }
 
   /** The words of a bid's answer from the matched memories, with no tools (APP-274). @param {BidMatch} match @param {Memory[]} memories */
-  draftBid(match, memories) {
-    return draftBidAnswer(this.models, match, memories);
+  async draftBid(match, memories) {
+    try {
+      return await draftBidAnswer(this.models, match, memories);
+    } catch (error) {
+      if (error instanceof SignInExpiredError) {
+        await this.options.credentials.delete(error.providerId);
+        this.options.emit({ type: "signed-out", text: error.message });
+      }
+      throw error;
+    }
   }
 
   /** Read through what a connected app just brought in, quietly, once nothing else is running. @param {Reading} reading */

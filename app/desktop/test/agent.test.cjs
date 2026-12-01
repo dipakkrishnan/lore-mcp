@@ -1289,3 +1289,40 @@ test("an agent's saves are on Today as they come in, and what reading them write
     await rm(directory, { recursive: true });
   }
 });
+
+test("Ready.update annotates live agent-save cards without resurrecting dismissed cards or deleted memories", async () => {
+  const { worthReading, saved, judged, Ready } = require("../src/reading.cjs");
+  const apps = /** @type {SourceApp[]} */ ([{ id: "agent", name: "Personal agent", item: "save" }]);
+  const grok = /** @type {Reading} */ (worthReading({ name: "agent-1", label: "Grok", connector: "agent", app: "grok", added: 2 }, apps));
+  const saves = [{ id: 4, title: "Window seats" }, { id: 5, title: "Pricing" }];
+  const directory = await mkdtemp(join(tmpdir(), "lore-ready-"));
+  /** @type {number[]} */
+  const badges = [];
+  const ready = new Ready(join(directory, "memories-ready.json"), (count) => badges.push(count));
+  try {
+    await ready.add(saved(grok, saves));
+    await ready.seen();
+    // Delete memory 4 before judging finishes: only memory 5 should get its verdict, and 4 must stay gone.
+    await ready.forget(4);
+    const verdict = judged({ ...grok, judge: saves }, {
+      read: 2,
+      memories: [
+        { id: 4, worth_selling: true, why: "deleted" },
+        { id: 5, worth_selling: true, why: "real pricing rule" }
+      ]
+    });
+    await ready.update(verdict);
+    const [kept] = await ready.runs();
+    assert.equal(kept.seen, true, "annotating verdicts keeps seen state");
+    assert.deepEqual(kept.memories, [{ id: 5, title: "Pricing", sell: true, work: false, why: "real pricing rule" }]);
+
+    // Dismiss the card; a later judging update must never resurrect it.
+    await ready.dismiss([{ at: kept.at, by: kept.by?.id ?? null }]);
+    assert.deepEqual(await ready.runs(), []);
+    await ready.update(verdict);
+    assert.deepEqual(await ready.runs(), [], "dismissed card stays gone");
+    assert.equal(badges.at(-1), 0);
+  } finally {
+    await rm(directory, { recursive: true });
+  }
+});

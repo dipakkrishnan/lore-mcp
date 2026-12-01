@@ -1271,7 +1271,7 @@ class InboxView {
       }
       case "checkin": return { open: () => void talk.begin("evening"), done: () => { loads++; checkIn = null; render(); void window.lore.dismissCheckIn(); } };
       case "task": return { open: () => void openTask(/** @type {AgentTask} */ (ref), taskItems.find((item) => item.kind === ref)) };
-      case "reading": return { open: () => void openTask("synthesize") };
+      case "reading": return { open: () => show("automations") };
       case "memories": {
         const runs = groups.get(ref) ?? [];
         const by = runs[0]?.by;
@@ -1536,12 +1536,20 @@ class BidPage {
     if (failed || !candidates.some((candidate) => candidate.bid === id)) tell(failed || "Lore didn't draft an answer. Try again.", true);
   }
 
-  /** @param {PublicationCandidate} draft @param {string} answer */
-  async approve(draft, answer) {
-    this.approved.set(this.id, answer);
-    await decide(draft, true, { ...draft, content: answer });
-    if (candidates.some((candidate) => candidate.bid === draft.bid)) this.approved.delete(this.id);
-    render();
+  /** @param {PublicationCandidate} draft @param {string} answer @param {HTMLButtonElement} [approve] */
+  async approve(draft, answer, approve) {
+    const id = draft.bid || this.id;
+    this.approved.set(id, answer);
+    try {
+      await decide(draft, true, { ...draft, content: answer });
+    } finally {
+      if (candidates.some((candidate) => candidate.bid === id)) {
+        this.approved.delete(id);
+        if (approve) approve.disabled = false;
+        this.form = null;
+      }
+      render();
+    }
   }
 
   /** @param {Snapshot} s */
@@ -1591,6 +1599,7 @@ class BidPage {
       const kept = this.approved.get(id);
       const note = el("div", "answer-foot");
       note.append(glyph("check", "glyph g-sold"), el("span", "note", "Your answer is ready. Sending it to the buyer comes next."));
+      if (/^https?:\/\//.test(match.bid.url)) note.append(outLink("Open bid", match.bid.url));
       return [head, ...(kept ? [el("p", "body", kept)] : []), note];
     }
     if (state === "drafting") {
@@ -1618,7 +1627,7 @@ class BidPage {
       note.append(glyph("lock", "glyph"), `The buyer gets this answer only. ${match.memories.length === 1 ? "Your memory isn't" : `Your ${from} aren't`} part of it.`);
       const approve = button(`Approve · ${Inbox.dollars(match.bid.usd)}`, "primary", () => {
         approve.disabled = true;
-        void this.approve(current, text.value.trim() || current.content);
+        void this.approve(current, text.value.trim() || current.content, approve);
       });
       foot.append(note, button("Dismiss", "quiet", () => void this.dismiss(id)), approve);
       block.append(label, text, foot);
@@ -1650,7 +1659,7 @@ class BidPage {
       strength.append(signal(match.strength === "strong" ? 3 : 2), match.strength === "strong" ? "Strong" : "Good");
       prop("Match", strength);
     }
-    prop("Payment", "Card, straight to you");
+    prop("Payment", match.bid.card === false ? "No card on file" : "Card, straight to you");
     side.append(list);
     return side;
   }
@@ -4369,6 +4378,7 @@ class AgentSetup {
         form.reset();
         form.heading(`${who} is connected`, agentMark(app, who));
         form.text(`Your browser goes back to ${who} by itself.`);
+        if (app !== "instinct") form.body.append(...afterConnect(app, who));
         this.wait(allowed, who, true);
         form.arm({ primary: "Done" });
         form.focus();
@@ -5060,6 +5070,7 @@ function renderAccount() {
 function show(next) {
   if (next === "memories" || next === "store") shelf = next === "store" ? "sale" : "private";
   view = next === "memories" || next === "store" ? "inventory" : next === "automations" ? "settings" : next;
+  if (view !== "inbox" || !detailTask) void cancelDictation(false);
   if (view === "inventory") void loadSales();
   if (view !== "collection") { editingCollectionPrice = false; collectionDraft = ""; collectionPicks.clear(); collectionPasting = false; collectionAdding = false; collectionStep = 0; collectionSuggestion = ""; pickQuery = ""; collectionPending = null; pickBundle = null; reviewing = null; }
   if (view === "connectors") void loadAgents();
@@ -5981,6 +5992,8 @@ function sellAction(source) {
 
 /** @param {AgentTask} kind @param {TaskRecord} [record] @param {TaskRecord} [fallback] Used only when neither `record` nor a live entry in `taskItems` exists, so the header reflects the caller's best-known status instead of fabricating "Working". */
 async function openTask(kind, record, fallback) {
+  if (QUIET_TASKS.has(kind)) return;
+  if (detailTask !== kind && !talk.opening) void cancelDictation(false);
   pushedNote = false;
   task = kind;
   detailTask = kind;
@@ -5997,6 +6010,7 @@ async function openTask(kind, record, fallback) {
 
 /** @param {AgentTask} kind */
 async function startOver(kind) {
+  void cancelDictation(false);
   await window.lore.restart(kind);
   task = kind;
   detailTask = kind;
@@ -6013,6 +6027,7 @@ async function startOver(kind) {
 }
 
 function closeTask() {
+  void cancelDictation(false);
   detailTask = null;
   detailRecord = null;
   task = "capture";
@@ -6334,16 +6349,16 @@ function pushReceipt(s) {
 
 /** @param {PublicationCandidate} original @param {boolean} approve @param {PublicationCandidate} [candidate] */
 async function decide(original, approve, candidate = original) {
-  await settle(() => window.lore.decide({ original, candidate, approve }), approve);
+  await settle(() => window.lore.decide({ original, candidate, approve }), approve, Boolean(original.bid));
 }
 
-/** Apply one card, then offer the push once the last card is answered. @param {() => Promise<void>} action @param {boolean} approve */
-async function settle(action, approve) {
+/** Apply one card, then offer the push once the last card of this kind is answered. @param {() => Promise<void>} action @param {boolean} approve @param {boolean} [bid] */
+async function settle(action, approve, bid = false) {
   if ((await act(action, approve ? "Approved. It goes live with your next store update." : undefined)) && approve) approvedThisPass = true;
   // Ask the store what is still waiting: the reload act() ran can lose to a newer one (the agent watch reloads every
   // few seconds), and a stale list would hold back the push.
   const [left, extras] = await Promise.all([window.lore.candidates().catch(() => candidates), window.lore.extras().catch(() => extraDrafts)]);
-  if (left.length || extras.length) return;
+  if (left.some((draft) => Boolean(draft.bid) === bid) || (!bid && extras.length)) return;
   // The thread's last word was "ready for your approval below"; with every card skipped, close it.
   if (!approvedThisPass) return void (detailTask && say("Skipped. Nothing new is for sale."));
   approvedThisPass = false;
@@ -6450,6 +6465,7 @@ function usageRow(s) {
 
 /** Whether the welcome screen on show has said what usage events are sent. */
 let welcomed = false;
+let welcomingNotice = false;
 
 function enter() {
   const signedIn = Boolean(auth?.credentials.length);
@@ -6458,15 +6474,20 @@ function enter() {
   document.body.dataset.state = signedIn ? "app" : "welcome";
   if (signedIn) {
     welcomed = false;
+    welcomingNotice = false;
     render();
     void firstRun.read().then(load).then(opened);
     return;
   }
+  void cancelDictation(false);
   firstRun.reset();
   // The welcome screen says it (APP-250), so from here on events are kept, starting with this install's first.
-  if (!welcomed && !welcome.classList.contains("provisioning")) {
-    welcomed = true;
-    void noticed().catch(() => undefined);
+  if (!welcomed && !welcomingNotice && auth?.ready && !welcome.classList.contains("provisioning")) {
+    welcomingNotice = true;
+    void noticed()
+      .then(() => { if (!welcome.hidden) welcomed = true; })
+      .catch(() => undefined)
+      .finally(() => { welcomingNotice = false; });
   }
   // Signed out: a load still out is stale, and what it would have told waits for the next sign-in.
   loads++;
@@ -6571,7 +6592,7 @@ function onEvent(event) {
       welcome.classList.add("provisioning");
       welcomeNote.textContent = event.error ?? event.text ?? "";
       welcomeRetry.hidden = !event.error;
-      if (!auth) { auth = { credentials: [] }; enter(); }
+      if (!auth) { auth = { credentials: [], ready: false }; enter(); }
     }
   } else if (event.type === "dismiss") {
     if (redirectPrompt === event.id) offerRedirect(null);
@@ -6645,9 +6666,15 @@ const dictate = /** @type {HTMLButtonElement} */ ($("#dictate"));
 /** @type {{ stop(): Promise<Float32Array[]> } | null} */
 let recorder = null;
 let dictationLimit = 0;
+let dictationSeq = 0;
+let transcribing = false;
 let spoken = "";
 const dictationBox = $("#dictation");
 const dictationText = $("#dictation-text");
+/** Whether the composer is on screen and ready for dictation. */
+function composerVisible() {
+  return !appShell.hidden && !captureArea.hidden && !composer.hidden;
+}
 /** @param {"listening" | "transcribing" | null} mode */
 function dictationMode(mode) {
   if (mode) composer.dataset.mode = mode;
@@ -6699,22 +6726,34 @@ function wav(chunks) {
 }
 /** Starts listening into the composer, after what is already typed. */
 async function startDictation() {
+  if (recorder || transcribing || !composerVisible()) return;
+  const seq = ++dictationSeq;
   spoken = input.value.trim() ? `${input.value.trimEnd()} ` : "";
   dictate.disabled = true;
   try {
-    if (!(await window.lore.microphone())) {
+    const allowed = await window.lore.microphone();
+    if (seq !== dictationSeq) return;
+    if (!composerVisible()) { talk.end(); return; }
+    if (!allowed) {
       talk.end();
       tell(`Lore needs the microphone: System Settings → Privacy & Security → Microphone. ${DICTATE_HINT}`, true);
       return;
     }
-    recorder = await record();
+    const next = await record();
+    if (seq !== dictationSeq || !composerVisible()) {
+      await next.stop().catch(() => undefined);
+      if (seq === dictationSeq) talk.end();
+      return;
+    }
+    recorder = next;
     dictationMode("listening");
     dictationLimit = window.setTimeout(() => void finishDictation(), MAX_DICTATION_MS);
   } catch (error) {
+    if (seq !== dictationSeq) return;
     talk.end();
     tell(`Lore couldn't start the microphone: ${/** @type {Error} */ (error).message}. ${DICTATE_HINT}`, true);
   } finally {
-    if (!recorder) dictate.disabled = false;
+    if (seq === dictationSeq && !recorder && !transcribing) dictate.disabled = false;
   }
 }
 
@@ -6722,20 +6761,36 @@ async function startDictation() {
 async function finishDictation() {
   const active = recorder;
   if (!active) return;
+  const seq = dictationSeq;
+  const base = spoken;
+  const snapshotValue = input.value;
   recorder = null;
+  transcribing = true;
   clearTimeout(dictationLimit);
   dictationMode("transcribing");
   let text = "";
   try {
     text = (await window.lore.transcribe(wav(await active.stop()))).trim();
   } catch (error) {
+    if (seq !== dictationSeq) return;
+    transcribing = false;
     talk.end();
+    dictationMode(null);
     console.error(error);
     tell(`Lore couldn't transcribe that. ${DICTATE_HINT}`, true);
+    return;
   }
+  if (seq !== dictationSeq) return;
+  transcribing = false;
   dictationMode(null);
-  input.value = spoken + text;
-  fit(input);
+  if (input.value !== snapshotValue || !composerVisible()) {
+    talk.end();
+    return;
+  }
+  if (text) {
+    input.value = base + text;
+    fit(input);
+  }
   // Talking it through listens for the first turn only; after that the owner picks the microphone or the keyboard.
   const send = Boolean(talk.kind && text);
   talk.end();
@@ -6743,16 +6798,18 @@ async function finishDictation() {
   else input.focus({ preventScroll: true });
 }
 
-/** Esc while listening: what was said is dropped, and talking it through ends. */
-async function cancelDictation() {
+/** Stops any starting, live, or transcribing dictation and drops its audio. @param {boolean} [focus] */
+async function cancelDictation(focus = true) {
+  const had = Boolean(recorder || transcribing || talk.kind || talk.starting || !dictationBox.hidden);
+  dictationSeq++;
   const active = recorder;
-  if (!active) return;
   recorder = null;
+  transcribing = false;
   clearTimeout(dictationLimit);
-  talk.end();
-  await active.stop();
+  talk.kind = null;
   dictationMode(null);
-  input.focus({ preventScroll: true });
+  if (active) await active.stop().catch(() => undefined);
+  if (focus && had && composerVisible()) input.focus({ preventScroll: true });
 }
 
 dictate.addEventListener("click", () => void (recorder ? finishDictation() : startDictation()));
@@ -6768,6 +6825,7 @@ const talk = {
   starting: false,
   /** @param {"capture" | "evening"} kind */
   async begin(kind) {
+    if (recorder || transcribing) await cancelDictation(false);
     this.kind = kind;
     this.opening = true;
     try {
@@ -6780,15 +6838,15 @@ const talk = {
   },
   end() {
     this.kind = null;
-    dictationMode(recorder ? "listening" : null);
+    if (!transcribing) dictationMode(recorder ? "listening" : null);
   },
   /** Listens when its thread waits on the owner's words: no card to approve, nothing typed, Lore not working. */
   listen() {
-    if (!this.kind || this.opening || this.starting) return;
+    if (!this.kind || this.opening || this.starting || transcribing) return;
     // Leaving the thread ends it even mid-listen: the recorder is stopped and its audio dropped, not left hot offscreen.
-    if (detailTask !== this.kind || view !== "inbox") return void (recorder ? cancelDictation() : this.end());
+    if (detailTask !== this.kind || view !== "inbox") return void cancelDictation(false);
     // A card to approve ends it too: the owner is asked to look, not listened over.
-    if (recorder) return void (shownRequest()?.current && cancelDictation());
+    if (recorder) return void (shownRequest()?.current && cancelDictation(false));
     // The owner speaks first in a new thread; after that, only once Lore has answered.
     if (lines.at(-1)?.owner || busy || composer.hidden || input.disabled || shownRequest()?.current || input.value.trim()) return;
     this.starting = true;
@@ -7089,7 +7147,7 @@ welcomeRetry.addEventListener("click", () => {
 });
 document.addEventListener("keydown", (event) => {
   // While listening, Enter is done and Esc stops; neither reaches the page beneath.
-  if (recorder && (event.key === "Enter" || event.key === "Escape")) {
+  if (recorder && composerVisible() && (event.key === "Enter" || event.key === "Escape")) {
     event.preventDefault();
     event.stopPropagation();
     void (event.key === "Enter" ? finishDictation() : cancelDictation());
@@ -7157,11 +7215,11 @@ keyForm.addEventListener("submit", (event) => {
   void signIn(provider, "api_key", value);
 });
 
-Object.assign(window, { __lore: { show, openTask, preview: renderRequest, event: onEvent, load, signIn: () => { previewSignIn = true; auth = { credentials: [{ providerId: "anthropic", type: "oauth" }] }; enter(); } } });
+Object.assign(window, { __lore: { show, openTask, preview: renderRequest, event: onEvent, load, signIn: () => { previewSignIn = true; auth = { credentials: [{ providerId: "anthropic", type: "oauth" }], ready: true }; enter(); } } });
 
 function boot() {
   if (previewSignIn) return;
-  window.lore.agentStatus().then((result) => { auth = result; enter(); }).catch(() => { auth = { credentials: [] }; enter(); });
+  window.lore.agentStatus().then((result) => { auth = result; enter(); }).catch(() => { auth = { credentials: [], ready: false }; enter(); });
 }
 
 boot();

@@ -111,7 +111,7 @@ function registerIpc(loreHome, schedule, watch, outgoing) {
   ipcMain.handle("update:install", () => updates.install());
   ipcMain.handle("dictation:transcribe", (_event, /** @type {ArrayBuffer} */ wav) => transcribe({ ...whisper, dir: app.getPath("temp") }, Buffer.from(wav)));
   ipcMain.handle("setup:retry", () => (agent ? undefined : boot(loreHome, outgoing)));
-  ipcMain.handle("agent:status", () => agent?.status() ?? { credentials: [] });
+  ipcMain.handle("agent:status", async () => (agent ? { ...(await agent.status()), ready: true } : { credentials: [], ready: false }));
   ipcMain.handle("agent:prompt", async (_event, input) => {
     if (!input || typeof input.text !== "string" || input.text.length > 100_000 || !TASKS.has(input.task) || (input.from !== undefined && !TASKS.has(input.from)) || (input.memory !== undefined && !Number.isInteger(input.memory)) || (input.source !== undefined && typeof input.source !== "string")) {
       throw new Error("Invalid prompt");
@@ -137,7 +137,7 @@ function registerIpc(loreHome, schedule, watch, outgoing) {
     if (input.secret !== undefined && typeof input.secret !== "string") throw new Error("Invalid key");
     return ready().login(input.providerId, input.type, input.secret).then((auth) => {
       void lore(loreHome, ["telemetry", "record", "signin.completed"]).catch(() => undefined);
-      return auth;
+      return { ...auth, ready: true };
     });
   });
   ipcMain.handle("usage:record", (_event, name, step) => {
@@ -153,9 +153,9 @@ function registerIpc(loreHome, schedule, watch, outgoing) {
     return shell.openPath(log);
   });
   ipcMain.handle("auth:cancel", () => agent?.cancelLogin());
-  ipcMain.handle("auth:logout", (_event, providerId) => {
+  ipcMain.handle("auth:logout", async (_event, providerId) => {
     if (typeof providerId !== "string") throw new Error("Invalid provider");
-    return ready().logout(providerId);
+    return { ...(await ready().logout(providerId)), ready: true };
   });
   ipcMain.handle("search:query", (_event, query) => {
     if (typeof query !== "string" || query.length > 200) throw new Error("Invalid search");
@@ -580,8 +580,8 @@ function watchBids() {
       const [only] = fresh.length === 1 ? fresh : [];
       for (const words of bidNews(fresh)) sales.notify(words, () => reveal({ type: "show", view: "inbox", ...(only ? { bid: only.bid.id } : {}) }));
       // Remembered only once the banners are up: one that failed is announced on the next look.
-      await bids.announced(fresh.map((match) => match.bid.id));
-      if (fresh.length) emit({ type: "changed" });
+      if (fresh.length) await bids.announced(fresh.map((match) => match.bid.id));
+      if (fresh.length || bids.changed) emit({ type: "changed" });
     } catch (error) {
       // Offline, or the board is down: the next look tries again.
       console.error("Lore could not read the bids board:", error);
@@ -792,7 +792,7 @@ async function start(loreHome, outgoing) {
         } catch (error) {
           console.error("Lore could not record which memories look worth selling:", error);
         }
-        await newMemories.extend(run);
+        await newMemories.update(run);
         emit({ type: "changed" });
         emit({ type: "ready" });
         return;

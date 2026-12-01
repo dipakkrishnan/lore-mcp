@@ -47,7 +47,7 @@ function boardBids(board) {
 }
 
 /** What the Bids page shows of a bid on the board, and nothing more. @param {Record<string, unknown>} bid @returns {BoardBid} */
-const boardBid = ({ id, question, usd, market, url, expires }) => /** @type {BoardBid} */ ({ id, question, usd, market: typeof market === "string" ? market : "", url: typeof url === "string" ? url : "", expires });
+const boardBid = ({ id, question, usd, market, url, expires, card }) => /** @type {BoardBid} */ ({ id, question, usd, market: typeof market === "string" ? market : "", url: typeof url === "string" ? url : "", expires, ...(card === undefined ? {} : { card: Boolean(card) }) });
 
 /** The open bids the owner's memories answer, and the last board read (APP-288), kept on disk with the ones the owner dismissed and the ones already
  * announced, so a relaunch never repeats a banner and a dismissed bid never comes back. Every change to the file goes
@@ -57,6 +57,8 @@ class BidWatch {
   #checking = null;
   /** The last change to the file; the next waits for it. @type {Promise<unknown>} */
   #writing = Promise.resolve();
+  /** Whether the last check changed the kept board or matches. */
+  changed = false;
 
   /** @param {{file: string, match: (board: {bids: Array<Record<string, unknown>>}) => Promise<BidMatch[]>, badge: (count: number) => void, url?: string, fetch?: typeof globalThis.fetch, now?: () => number}} options */
   constructor({ file, match, badge, url = BIDS_URL, fetch: read = globalThis.fetch, now = Date.now }) {
@@ -119,14 +121,24 @@ class BidWatch {
     const bytes = await response.arrayBuffer();
     if (bytes.byteLength > BOARD_BYTES) throw new Error("The bids board sent too much");
     const bids = boardBids(JSON.parse(new TextDecoder().decode(bytes)));
+    const board = bids.map(boardBid);
+    const byId = new Map(board.map((bid) => [bid.id, bid]));
     const found = bids.length ? await this.match({ bids }) : [];
     // Only ids still on the board are worth remembering; a bid that ended never comes back.
     const live = new Set(bids.map((bid) => /** @type {string} */ (bid.id)));
-    const state = await this.#change((state) => {
-      const dismissed = state.dismissed.filter((id) => live.has(id));
-      const matches = [...new Map(found.filter((match) => !dismissed.includes(match.bid.id)).map((match) => [match.bid.id, match])).values()];
-      return { matches, dismissed, announced: state.announced.filter((id) => live.has(id)), board: bids.map(boardBid) };
+    let changed = false;
+    const state = await this.#change((prev) => {
+      const dismissed = prev.dismissed.filter((id) => live.has(id));
+      const matches = [...new Map(found.filter((match) => !dismissed.includes(match.bid.id)).map((match) => {
+        const listed = byId.get(match.bid.id);
+        const bid = listed?.card === undefined || match.bid.card !== undefined ? match.bid : { ...match.bid, card: listed.card };
+        return [bid.id, bid === match.bid ? match : { ...match, bid }];
+      })).values()];
+      const next = { matches, dismissed, announced: prev.announced.filter((id) => live.has(id)), board };
+      changed = JSON.stringify(prev.board ?? []) !== JSON.stringify(next.board) || JSON.stringify(prev.matches) !== JSON.stringify(next.matches);
+      return next;
     });
+    this.changed = changed;
     return state.matches.filter((match) => !state.announced.includes(match.bid.id));
   }
 

@@ -129,6 +129,30 @@ class Ready {
     });
   }
 
+  /** Annotate memories still on kept cards from the same agent or app with verdicts, without resurrecting a dismissed
+   * card or a deleted memory. @param {ReadyRun} run */
+  update(run) {
+    return this.#change((runs) => {
+      const verdicts = new Map(run.memories.map((memory) => [memory.id, memory]));
+      if (!verdicts.size) return runs;
+      let changed = false;
+      const next = runs.map((each) => {
+        if (!each.by || !run.by || each.by.kind !== run.by.kind || each.by.id !== run.by.id) return each;
+        let hit = false;
+        const memories = each.memories.map((memory) => {
+          const verdict = verdicts.get(memory.id);
+          if (!verdict) return memory;
+          hit = true;
+          return { ...memory, sell: verdict.sell, work: verdict.work, why: verdict.why };
+        });
+        if (!hit) return each;
+        changed = true;
+        return { ...each, memories };
+      });
+      return changed ? next : runs;
+    });
+  }
+
   seen() {
     return this.#change((runs) => runs.map((run) => ({ ...run, seen: true })));
   }

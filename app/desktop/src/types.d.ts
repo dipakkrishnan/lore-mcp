@@ -317,7 +317,7 @@ type PublicationCandidate = {
 };
 
 /** An open bid on yourlore.dev, as the app keeps it. */
-type BoardBid = { id: string; question: string; usd: number; market: string; url: string; expires: string };
+type BoardBid = { id: string; question: string; usd: number; market: string; url: string; expires: string; card?: boolean };
 
 /** An open bid on yourlore.dev that the owner's memories answer, matched on this Mac (APP-274). */
 type BidMatch = {
@@ -571,6 +571,7 @@ interface Window {
 
 type AgentStatus = {
   credentials: ReadonlyArray<{ providerId: string; type: "oauth" | "api_key" }>;
+  ready?: boolean;
 };
 
 type OwnerQuestion = {
