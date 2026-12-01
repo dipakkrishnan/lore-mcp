@@ -19,12 +19,24 @@ export function storeOrigin(value: string): string | null {
   }
 }
 
+const LISTING_TIMEOUT_MS = 10_000;
+
+/** A seller's store couldn't be reached or was temporarily unavailable. */
+export class StoreError extends Error {}
+
 export async function listing(origin: string, piece: string): Promise<Listing | null> {
+  let response: Response;
   try {
-    const response = await fetch(`${origin}/p/${piece}.json`);
-    if (!response.ok) return null;
+    response = await fetch(`${origin}/p/${piece}.json`, { signal: AbortSignal.timeout(LISTING_TIMEOUT_MS) });
+  } catch (error) {
+    throw new StoreError(error instanceof Error ? error.message : String(error));
+  }
+  if (response.status === 404 || response.status === 410) return null;
+  if (response.status >= 500 || response.status === 429) throw new StoreError(`Store answered ${response.status}`);
+  if (!response.ok) return null;
+  try {
     const found: Listing = await response.json();
-    return found.id === piece ? found : null;
+    return found && found.id === piece ? found : null;
   } catch {
     return null;
   }

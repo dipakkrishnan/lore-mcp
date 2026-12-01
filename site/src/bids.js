@@ -161,7 +161,7 @@ export class BidBook extends DurableObject {
 
   /** The bid and its saved card's ids, for the buyer holding its key; null for anyone else. */
   async buyer(id, key, now = Date.now()) {
-    const found = this.find(id, now);
+    const found = await this.find(id, now);
     const row = found && this.#buyer(id);
     return row && typeof key === "string" && (await same(await digest(key), row.key_hash)) ? { found, customer: row.customer } : null;
   }
@@ -189,7 +189,7 @@ export class BidBook extends DurableObject {
    * bid whose charge was declined, records the new card and tries the same answer again.
    */
   async cardSaved(id, { customer, payment_method }, now = Date.now()) {
-    const found = this.find(id, now);
+    const found = await this.find(id, now);
     const row = found && this.#buyer(id);
     if (!row || row.payment_method === payment_method) return false;
     const status = statusOf(found.bid, found.events, now);
@@ -198,7 +198,7 @@ export class BidBook extends DurableObject {
     if (status === "pending") this.#append(id, "opened", iso(now), { card: true });
     else this.#append(id, "card_updated", iso(now));
     const refused = declined(found.events);
-    if (refused) this.#append(id, "accepted", iso(now), { answer: refused.data.answer, auto: false });
+    if (refused && refused.data?.reason !== "seller") this.#append(id, "accepted", iso(now), { answer: refused.data.answer, auto: false });
     await this.#schedule(now);
     return true;
   }
@@ -259,10 +259,12 @@ export class BidBook extends DurableObject {
     let retry = false;
     for (const { id, seq, answer } of this.#unsent()) {
       if (this.#sending.has(seq)) continue;
-      this.#sending.add(seq);
+      const current = this.#read(id);
+      if (!current || statusOf(current.bid, current.events) !== "paying" || paying(current.events)?.seq !== seq) continue;
       const row = this.#buyer(id);
-      const found = this.#read(id);
-      const piece = found.events.filter((e) => e.type === "answered")[answer];
+      const piece = current.events.filter((e) => e.type === "answered")[answer];
+      if (!row?.customer || !row?.payment_method || !piece) continue;
+      this.#sending.add(seq);
       try {
         const result = await this.env.CHECKOUT.charge({
           bid: id,
@@ -270,8 +272,8 @@ export class BidBook extends DurableObject {
           customer: row.customer,
           payment_method: row.payment_method,
           piece_url: piece.data.piece_url,
-          usd_cents: found.bid.usd_cents,
-          question: found.bid.question
+          usd_cents: current.bid.usd_cents,
+          question: current.bid.question
         });
         // Checkout says to try again when Stripe couldn't be reached; the same attempt id keeps it one charge.
         if (result.retry) retry = true;
@@ -290,15 +292,15 @@ export class BidBook extends DurableObject {
   }
 
   /** A bid and its events, or null when there is none or it was removed. */
-  find(id, now = Date.now()) {
-    this.#expire(now);
+  async find(id, now = Date.now()) {
+    if (this.#expire(now)) await this.ctx.storage.setAlarm(now);
     const found = this.#read(id);
     return found && statusOf(found.bid, found.events, now) !== "removed" ? found : null;
   }
 
   /** Open and answered bids, carded ones first, then newest first. A bid still waiting on its card isn't listed. */
-  live(now = Date.now()) {
-    this.#expire(now);
+  async live(now = Date.now()) {
+    if (this.#expire(now)) await this.ctx.storage.setAlarm(now);
     const ids = this.sql
       .exec(
         `SELECT id FROM bids b WHERE expires > ? AND ${UNENDED}
@@ -313,13 +315,13 @@ export class BidBook extends DurableObject {
   }
 
   /** Answered and then left to end without a fill: how often buyers walk away (MON-051). Counted as each bid ends. */
-  walkedAway(now = Date.now()) {
-    this.#expire(now);
+  async walkedAway(now = Date.now()) {
+    if (this.#expire(now)) await this.ctx.storage.setAlarm(now);
     return this.#meta("walked_away") ?? 0;
   }
 
   async answer(id, { handle, piece_url, preview, usd_cents }, now = Date.now()) {
-    const found = this.find(id, now);
+    const found = await this.find(id, now);
     if (!found) return "missing";
     if (!["open", "answered"].includes(statusOf(found.bid, found.events, now))) return "ended";
     this.#append(id, "answered", iso(now), { handle, piece_url, preview, usd_cents });
@@ -328,11 +330,13 @@ export class BidBook extends DurableObject {
     return { found: this.#read(id), callback: callback_url };
   }
 
-  /** Takes a bid down as spam. False when there is no such bid. */
-  remove(id, now = Date.now()) {
-    if (!this.find(id, now)) return false;
+  /** Takes a bid down as spam. Returns "removed", "missing", or "paying" when a charge is in flight. */
+  async remove(id, now = Date.now()) {
+    const found = await this.find(id, now);
+    if (!found) return "missing";
+    if (statusOf(found.bid, found.events, now) === "paying") return "paying";
     this.#append(id, "removed", iso(now));
-    return true;
+    return "removed";
   }
 
   #read(id) {
@@ -387,11 +391,11 @@ export class BidBook extends DurableObject {
    * records it. The cursor keeps each read's work to the bids that just ended, not the whole history.
    */
   #expire(now) {
-    this.#acceptDue(now);
+    const accepted = this.#acceptDue(now);
     this.#endDeclined(now);
     const since = this.#meta("swept") ?? "";
     const until = iso(now);
-    if (until <= since) return;
+    if (until <= since) return accepted;
     // A bid with an accepted answer ends through its payment, not the clock.
     const ending = `FROM bids b WHERE expires > ? AND expires <= ? AND ${UNENDED}
       AND NOT EXISTS (SELECT 1 FROM bid_events e WHERE e.bid_id = b.id AND e.type = 'accepted')`;
@@ -399,13 +403,14 @@ export class BidBook extends DurableObject {
     this.sql.exec(`INSERT INTO bid_events (bid_id, type, at, data) SELECT id, 'expired', expires, NULL ${ending} ORDER BY expires`, since, until);
     this.#setMeta("swept", until);
     if (walked) this.#setMeta("walked_away", (this.#meta("walked_away") ?? 0) + walked);
+    return accepted;
   }
 
-  /** Accepts the first answer of each carded bid whose two days (or week) are up; the alarm sends the charge. */
+  /** Accepts the first answer of each carded bid whose two days (or week) are up; returns whether any were accepted. */
   #acceptDue(now) {
     const due = this.sql.exec(`SELECT b.id ${WAITING} AND MIN(julianday(${FIRST_ANSWER}) + 2, julianday(b.expires)) <= julianday(?)`, iso(now)).toArray();
     for (const { id } of due) this.#append(id, "accepted", iso(now), { answer: 0, auto: true });
-    if (due.length) this.ctx.storage.setAlarm(now);
+    return due.length > 0;
   }
 
   /** A declined card not replaced within two days, once the bid's week is over, ends the bid unfilled. */
@@ -418,7 +423,7 @@ export class BidBook extends DurableObject {
       const refused = declined(events);
       if (!refused || now < Math.max(Date.parse(refused.at) + ACCEPT_MS, Date.parse(bid.expires))) continue;
       this.#append(id, "expired", iso(now));
-      this.#setMeta("walked_away", (this.#meta("walked_away") ?? 0) + 1);
+      if (refused.data?.reason !== "seller") this.#setMeta("walked_away", (this.#meta("walked_away") ?? 0) + 1);
     }
   }
 }

@@ -87,6 +87,7 @@ export function createSetupSession(env: Env, setup: { bid: string; customer: str
     new URLSearchParams({
       mode: "setup",
       currency: "usd",
+      "payment_method_types[0]": "card",
       customer: setup.customer,
       "metadata[lore_bid]": setup.bid,
       "setup_intent_data[metadata][lore_bid]": setup.bid,

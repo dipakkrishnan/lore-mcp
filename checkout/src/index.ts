@@ -23,7 +23,7 @@ async function create(request: Request, env: Env): Promise<Response> {
   const piece = field("id");
   if (!origin || !PIECE.test(piece)) return text(400, "That isn't a Lore piece.");
   // Price, payee and name all come from the store itself, never the buyer's form.
-  const found = await listing(origin, piece);
+  const found = await listing(origin, piece).catch(() => null);
   if (!found) return text(404, "This piece isn't for sale.");
   if (!ACCOUNT.test(found.stripe_account) || !(found.price_usd >= CARD_MINIMUM_USD)) {
     return text(409, "This store doesn't take cards.");

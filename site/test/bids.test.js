@@ -431,7 +431,7 @@ describe("a card on every person's bid (MON-054)", () => {
   test("placing by form saves a card first; the bid opens only when checkout says Stripe saved it", async () => {
     const response = await placeForm();
     const [, id] = response.headers.get("location").match(/setup\/([a-z0-9]{10})$/);
-    expect(response.headers.get("set-cookie")).toMatch(new RegExp(`^lore_bid_${id}=[a-z0-9]{32}; Path=/b/${id}; Max-Age=2592000; Secure; HttpOnly; SameSite=Lax$`));
+    expect(response.headers.get("set-cookie")).toMatch(new RegExp(`^lore_bid_${id}=[a-z0-9]{32}; Path=/b/; Max-Age=2592000; Secure; HttpOnly; SameSite=Lax$`));
     const [{ setup }] = await env.CHECKOUT.asked();
     expect(setup).toEqual({ bid: id, question: QUESTION, customer: null, return_url: `https://yourlore.dev/b/${id}` });
     expect(await shape(id)).toMatchObject({ status: "pending", card: false, events: [] });
@@ -470,7 +470,15 @@ describe("a card on every person's bid (MON-054)", () => {
     expect(body.key).toMatch(/^[a-z0-9]{32}$/);
     expect(body.manage_url).toBe(`${body.url}?key=${body.key}`);
     const page = await call(`/b/${body.id}?key=${body.key}`);
-    expect(page.headers.get("set-cookie")).toContain(`lore_bid_${body.id}=${body.key}`);
+    expect(page.status).toBe(303);
+    expect(page.headers.get("location")).toBe(`/b/${body.id}`);
+    expect(page.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(page.headers.get("set-cookie")).toMatch(new RegExp(`^lore_bid_${body.id}=${body.key}; Path=/b/;`));
+    const cookie = page.headers.get("set-cookie").split(";")[0];
+    const landed = await call(`/b/${body.id}`, { headers: { cookie } });
+    expect(landed.status).toBe(200);
+    expect(landed.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(await landed.text()).toContain("This is your bid.");
     expect(await shape(body.id, { authorization: `Bearer ${body.key}` })).toMatchObject({ receipt_url: null, payment_problem: null });
     expect(await shape(body.id)).not.toHaveProperty("receipt_url");
   });
@@ -674,6 +682,139 @@ describe("a card on every person's bid (MON-054)", () => {
     expect(await listed()).toEqual([]);
     await drain();
     expect(await listed()).toEqual([id]);
+  });
+
+  test("a seller-side refusal keeps other answers acceptable, doesn't ask for a new card or loop on card save, and doesn't count as walked away", async () => {
+    const { id, cookie } = await cardedBid();
+    const broken = { ...ANSWER, handle: "broken", piece_url: "https://seller-refused.example.com/p/bbbbbbbbbbbbbbbbbbbbbbbb" };
+    await answer(id, broken);
+    await answer(id, ANSWER);
+    await sendJson(`/b/${id}/accept`, "POST", { answer: 0 }, { cookie });
+    await drain();
+    expect((await shape(id)).status).toBe("answered");
+
+    const html = await (await call(`/b/${id}`, { headers: { cookie } })).text();
+    expect(html).toContain("The seller can&#39;t take card payments right now. @broken couldn't be paid. Your card wasn't charged. You can accept another answer.");
+    expect(html).not.toContain("Update your card");
+    expect(html).not.toContain(`action="/b/${id}/card"`);
+    expect(html).not.toContain('name="answer" value="0"');
+    expect(html).toContain('name="answer" value="1"');
+    expect(html).toContain("Accept and pay $20");
+
+    expect((await sendJson(`/b/${id}/card`, "POST", {}, { cookie })).status).toBe(409);
+    // Even if a cardSaved webhook arrives, it must not re-accept the seller-refused answer.
+    expect(await exports.BidRail.cardSaved(id, { customer: "cus_buyer", payment_method: "pm_card_mastercard" })).toBe(true);
+    expect((await shape(id)).status).toBe("answered");
+    expect((await shape(id)).events.filter((e) => e.type === "accepted")).toHaveLength(1);
+
+    // Accepting the other answer pays and fills cleanly.
+    expect((await sendJson(`/b/${id}/accept`, "POST", { answer: 1 }, { cookie })).status).toBe(202);
+    await drain();
+    expect(await exports.BidRail.paid(id, await settlement(id))).toBe("filled");
+
+    // A bid left unfilled after a seller-side refusal ends without incrementing walked_away.
+    const { id: endedId, cookie: endedCookie } = await cardedBid();
+    await answer(endedId, broken);
+    await sendJson(`/b/${endedId}/accept`, "POST", { answer: 0 }, { cookie: endedCookie });
+    await drain();
+    const afterWeek = Date.now() + LIFETIME_MS + 60_000;
+    expect((await book().find(endedId, afterWeek)).events.at(-1).type).toBe("expired");
+    expect(await book().walkedAway(afterWeek)).toBe(0);
+  });
+
+  test("POST /b/:id/accept rejects empty, boolean, null, array, or non-integer answer values with 400", async () => {
+    const { id, cookie } = await cardedBid();
+    await answer(id);
+    for (const body of [{}, { answer: "" }, { answer: null }, { answer: false }, { answer: [] }, { answer: "0" }, { answer: -1 }, { answer: 0.5 }]) {
+      const reply = await sendJson(`/b/${id}/accept`, "POST", body, { cookie });
+      expect(reply.status, JSON.stringify(body)).toBe(400);
+    }
+    for (const formBody of ["", "answer=", "answer=%20%20", "answer=-1", "answer=abc", "answer=0.5"]) {
+      const reply = await call(`/b/${id}/accept`, { method: "POST", headers: { cookie, "content-type": "application/x-www-form-urlencoded" }, body: formBody });
+      expect(reply.status, formBody).toBe(400);
+    }
+    expect((await shape(id)).status).toBe("answered");
+    expect(await charges()).toEqual([]);
+
+    const ok = await call(`/b/${id}/accept`, { method: "POST", headers: { cookie, "content-type": "application/x-www-form-urlencoded" }, body: "answer=%200%20" });
+    expect(ok.status).toBe(303);
+    expect((await shape(id)).status).toBe("paying");
+  });
+
+  test("a paying bid can't be removed, and alarm skips any bid no longer paying before charging", async () => {
+    const { id, cookie } = await cardedBid();
+    await answer(id);
+    await sendJson(`/b/${id}/accept`, "POST", { answer: 0 }, { cookie });
+    const refused = await call(`/b/${id}`, { method: "DELETE", headers: ADMIN });
+    expect(refused.status).toBe(409);
+    expect((await shape(id)).status).toBe("paying");
+    await drain();
+    expect(await exports.BidRail.paid(id, await settlement(id))).toBe("filled");
+
+    // If a bid transitions out of paying before alarm() reaches it, alarm() re-reads state and doesn't charge.
+    const { id: skipped, cookie: skippedCookie } = await cardedBid();
+    await answer(skipped);
+    await runInDurableObject(book(), async (instance, state) => {
+      await instance.accept(skipped, skippedCookie.split("=")[1], 0);
+      await state.storage.deleteAlarm();
+      state.storage.sql.exec("INSERT INTO bid_events (bid_id, type, at, data) VALUES (?, 'removed', ?, NULL)", skipped, new Date().toISOString());
+      await instance.alarm();
+    });
+    expect((await charges()).filter((c) => c.bid === skipped)).toEqual([]);
+  });
+
+  test("auto-accepting on read awaits scheduling the alarm, and alarm doesn't re-schedule itself unnecessarily", async () => {
+    const now = Date.now();
+    const due = now + ACCEPT_MS + 60_000;
+    const { id } = await cardedBid();
+    await book().answer(id, { ...ANSWER, usd_cents: 2000 }, now);
+    await runInDurableObject(book(), async (instance, state) => {
+      await state.storage.deleteAlarm();
+      let finishAlarm;
+      const original = state.storage.setAlarm.bind(state.storage);
+      const spy = vi.spyOn(state.storage, "setAlarm").mockImplementation(
+        (time) =>
+          new Promise((resolve) => {
+            finishAlarm = () => original(time).then(resolve);
+          })
+      );
+      try {
+        const pending = instance.find(id, due);
+        let done = false;
+        pending.then(() => {
+          done = true;
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(spy).toHaveBeenCalledTimes(1);
+        expect(spy).toHaveBeenCalledWith(due);
+        expect(done).toBe(false);
+        finishAlarm();
+        const found = await pending;
+        expect(done).toBe(true);
+        expect(found.events.at(-1).type).toBe("accepted");
+      } finally {
+        spy.mockRestore();
+      }
+    });
+    await drain();
+
+    // When alarm() itself auto-accepts a due bid and charges it, #acceptDue does not call setAlarm.
+    await runInDurableObject(book(), async (instance, state) => {
+      const past = Date.now() - ACCEPT_MS - 60_000;
+      const placedBid = await instance.place({ question: QUESTION, usd_cents: 2000, market: "rl-evals" }, { card: true });
+      const third = placedBid.found.bid.id;
+      await instance.cardSaved(third, { customer: "cus_buyer", payment_method: "pm_card_visa" });
+      await instance.answer(third, { ...ANSWER, usd_cents: 2000 }, past);
+      await state.storage.deleteAlarm();
+      const spy = vi.spyOn(state.storage, "setAlarm");
+      try {
+        await instance.alarm();
+        expect(spy).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    });
   });
 });
 

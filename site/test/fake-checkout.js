@@ -13,6 +13,9 @@ export class BidCards extends WorkerEntrypoint {
 
   charge(request) {
     asked.push({ charge: request });
+    if (request.piece_url.includes("seller-refused") || request.payment_method === "pm_seller_refused") {
+      return { ok: false, reason: "seller", message: "The seller can't take card payments right now." };
+    }
     if (request.payment_method === "pm_unreachable") return { ok: false, retry: true };
     if (request.payment_method === "pm_declined") return { ok: false, reason: "card_declined", message: "Your card was declined." };
     if (request.payment_method === "pm_authenticate") return { ok: false, reason: "authentication_required", message: "Your bank wants to confirm this payment." };

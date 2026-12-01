@@ -15,15 +15,16 @@ const BID_PATH = /^\/b\/([^/.]+)(\.json|\/answers|\/accept|\/card)?\/?$/;
 const ID = /^[a-z0-9]{10}$/;
 const KEY = /^[a-z0-9]{32}$/;
 const KEY_DAYS = 30;
-const PRIVATE = { "cache-control": "no-store" };
+const PRIVATE = { "cache-control": "no-store", "referrer-policy": "no-referrer" };
 const PUBLIC = { ...PRIVATE, "access-control-allow-origin": "*" };
 
 const json = (data, status = 200, headers = PRIVATE) => Response.json(data, { status, headers });
-const html = (body, status = 200, cache = "no-store") => new Response(body, { status, headers: { "content-type": "text/html; charset=utf-8", "cache-control": cache } });
+const html = (body, status = 200, cache = "no-store") =>
+  new Response(body, { status, headers: { "content-type": "text/html; charset=utf-8", "cache-control": cache, "referrer-policy": "no-referrer" } });
 const refuse = (allow) => new Response(null, { status: 405, headers: { allow } });
 const go = (location, cookie) => new Response(null, { status: 303, headers: { location, ...PRIVATE, ...(cookie ? { "set-cookie": cookie } : {}) } });
 /** The buyer's key, kept by their browser for this bid's pages only. */
-const keyCookie = (id, key) => `lore_bid_${id}=${key}; Path=/b/${id}; Max-Age=${KEY_DAYS * 86_400}; Secure; HttpOnly; SameSite=Lax`;
+const keyCookie = (id, key) => `lore_bid_${id}=${key}; Path=/b/; Max-Age=${KEY_DAYS * 86_400}; Secure; HttpOnly; SameSite=Lax`;
 
 export const isBidPath = (path) => ["/bids", "/bids/", "/bids.json", "/bids/stats.json"].includes(path) || path.startsWith("/b/");
 
@@ -101,10 +102,17 @@ export class BidDesk {
     const [mine, markets] = await Promise.all([this.buyer(id, given), this.markets()]);
     const found = mine?.found ?? (await this.book.find(id));
     if (!found) return html(missingBidPage(), 404);
-    const buyer = mine && { key: mine.key, receipt: receiptUrl(found), problem: declined(found.events)?.data.message ?? "", error };
-    const response = html(bidPage(publicBid(found, this.origin), { markets, buyer }), status);
-    if (mine && given === mine.key) response.headers.set("set-cookie", keyCookie(id, mine.key));
-    return response;
+    if (this.request.method === "GET" && mine && given === mine.key) return go(`/b/${id}`, keyCookie(id, mine.key));
+    const refused = declined(found.events);
+    const buyer = mine && {
+      key: mine.key,
+      receipt: receiptUrl(found),
+      problem: refused?.data.message ?? "",
+      problemReason: refused?.data.reason ?? "",
+      problemAnswer: refused?.data.answer ?? null,
+      error
+    };
+    return html(bidPage(publicBid(found, this.origin), { markets, buyer }), status);
   }
 
   async place() {
@@ -147,7 +155,15 @@ export class BidDesk {
   async accept(id) {
     const fields = await this.fields();
     const asJson = (this.request.headers.get("content-type") ?? "").includes("application/json");
-    const answer = Number(fields?.answer);
+    const raw = fields?.answer;
+    const valid = asJson
+      ? typeof raw === "number" && Number.isInteger(raw) && raw >= 0
+      : typeof raw === "string" && /^\d+$/.test(raw.trim());
+    if (!valid) {
+      const message = "Pick an answer to accept.";
+      return asJson ? json({ error: message }, 400) : this.page(id, message, 400);
+    }
+    const answer = asJson ? raw : Number(raw.trim());
     const result = await this.book.accept(id, this.key(), answer);
     const problem = {
       missing: [403, "Only the person who placed this bid can accept an answer."],
@@ -165,7 +181,8 @@ export class BidDesk {
     const fail = (error, status) => (asJson ? json({ error }, status) : mine ? this.page(id, error, status) : html(missingBidPage(), 404));
     if (!mine) return fail("Only the person who placed this bid can change its card.", 403);
     const { bid, events } = mine.found;
-    if (!["pending", "open", "answered"].includes(publicBid(mine.found, this.origin).status) || (bid.card && !declined(events))) {
+    const refused = declined(events);
+    if (!["pending", "open", "answered"].includes(publicBid(mine.found, this.origin).status) || (bid.card && (!refused || refused.data?.reason === "seller"))) {
       return fail("This bid's card can't be changed now.", 409);
     }
     const setup = await this.setup(id, bid.question, mine.customer);
@@ -205,7 +222,10 @@ export class BidDesk {
 
   async remove(id) {
     if (!(await this.owner())) return json({ error: "Taking a bid down needs the owner's token." }, 401);
-    return (await this.book.remove(id)) ? json({ id, status: "removed" }) : json({ error: "No bid by that id." }, 404);
+    const result = await this.book.remove(id);
+    if (result === "missing") return json({ error: "No bid by that id." }, 404);
+    if (result === "paying") return json({ error: "This bid has a payment in flight." }, 409);
+    return json({ id, status: "removed" });
   }
 
   /** Per client and site-wide, on the rate-limit bindings. The address is only a bucket key; nothing stores it. */

@@ -13,24 +13,40 @@ type Sent = { url: string; method: string; headers: Headers; body: URLSearchPara
 type Rail = { told(): Promise<Record<string, [string, Record<string, unknown>]>[]>; forget(): Promise<void> };
 const rail = () => env.BIDS_RAIL as unknown as Rail;
 
-type Options = { store?: ReturnType<typeof listing> | null; boundTo?: string; charge?: { status: number; body: unknown }; setup?: Record<string, unknown>; noticeStatus?: number };
+type Options = {
+  store?: ReturnType<typeof listing> | null;
+  storeStatus?: number;
+  storeThrows?: Error;
+  boundTo?: string;
+  boundStatus?: number;
+  charge?: { status: number; body: unknown };
+  setup?: Record<string, unknown>;
+  noticeStatus?: number;
+};
 
 /** Stripe and the seller's store, stubbed. Every Stripe request is recorded; anything unexpected throws. */
-function stripe({ store = listing(), boundTo = STORE, charge, setup = {}, noticeStatus = 200 }: Options = {}) {
+function stripe({ store = listing(), storeStatus, storeThrows, boundTo = STORE, boundStatus = 200, charge, setup = {}, noticeStatus = 200 }: Options = {}) {
   const sent: Sent[] = [];
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const request = new Request(input, init);
     const url = new URL(request.url);
     const path = url.pathname;
     const record = async () => sent.push({ url: request.url, method: request.method, headers: request.headers, body: new URLSearchParams(await request.text()) });
-    if (url.origin === STORE && path === `/p/${PIECE}.json`) return store ? Response.json(store) : new Response("", { status: 404 });
+    if (url.origin === STORE && path === `/p/${PIECE}.json`) {
+      if (storeThrows) throw storeThrows;
+      if (storeStatus !== undefined) return new Response("", { status: storeStatus });
+      return store ? Response.json(store) : new Response("", { status: 404 });
+    }
     if (url.origin === STORE && path === `/p/${PIECE}/paid`) {
       await record();
       return Response.json({}, { status: noticeStatus });
     }
     if (url.origin !== STRIPE_API) throw new Error(`unexpected outbound fetch during test: ${request.method} ${url}`);
     await record();
-    if (path.startsWith("/v2/core/accounts/")) return Response.json({ id: ACCOUNT, metadata: { lore_store: boundTo } });
+    if (path.startsWith("/v2/core/accounts/")) {
+      if (boundStatus !== 200) return Response.json({ error: { code: "account_invalid", message: "no" } }, { status: boundStatus });
+      return Response.json({ id: ACCOUNT, metadata: { lore_store: boundTo } });
+    }
     if (path === "/v1/customers") return Response.json({ id: "cus_new" });
     if (path === "/v1/checkout/sessions") return Response.json({ id: "cs_test_setup", url: "https://checkout.stripe.test/c/setup/cs_test_setup" });
     if (path.startsWith("/v1/setup_intents/")) return Response.json({ status: "succeeded", customer: "cus_buyer", payment_method: "pm_saved", metadata: { lore_bid: BID }, ...setup });
@@ -74,8 +90,7 @@ describe("saving a bidder's card", () => {
     expect(sent.map((s) => s.headers.get("stripe-account"))).toEqual([null, null]);
     expect(sent[0].headers.get("idempotency-key")).toBe(`bid-${BID}-customer`);
     const session = Object.fromEntries(sent[1].body);
-    expect(session).toMatchObject({ mode: "setup", currency: "usd", customer: "cus_new", "setup_intent_data[metadata][lore_bid]": BID, success_url: `https://yourlore.dev/b/${BID}` });
-    expect(session).not.toHaveProperty("payment_method_types[0]");
+    expect(session).toMatchObject({ mode: "setup", currency: "usd", "payment_method_types[0]": "card", customer: "cus_new", "setup_intent_data[metadata][lore_bid]": BID, success_url: `https://yourlore.dev/b/${BID}` });
   });
 
   it("reuses the buyer's customer when they replace a card, and answers null when Stripe can't", async () => {
@@ -143,7 +158,7 @@ describe("charging an accepted answer", () => {
   });
 
   it("charges no one when the piece's store doesn't take cards into an account tied to it", async () => {
-    const cases: Options[] = [{ store: null }, { store: listing({ stripe_account: "" }) }, { boundTo: "https://someone-else.test" }];
+    const cases: Options[] = [{ store: null }, { storeStatus: 410 }, { store: listing({ stripe_account: "" }) }, { boundTo: "https://someone-else.test" }];
     for (const options of cases) {
       const sent = stripe(options);
       expect(await exports.BidCards.charge(CHARGE)).toMatchObject({ ok: false, reason: "seller" });
@@ -152,6 +167,40 @@ describe("charging an accepted answer", () => {
     }
     stripe();
     expect(await exports.BidCards.charge({ ...CHARGE, piece_url: "https://store.test/not-a-piece" })).toMatchObject({ ok: false, reason: "seller" });
+  });
+
+  it("retries transient seller-store errors instead of refusing permanently, and bounds store fetches with a timeout", async () => {
+    for (const options of [{ storeStatus: 503 }, { storeStatus: 429 }, { storeThrows: new TypeError("Network connection lost.") }, { storeThrows: new DOMException("Timed out", "TimeoutError") }]) {
+      const sent = stripe(options);
+      expect(await exports.BidCards.charge(CHARGE)).toEqual({ ok: false, retry: true });
+      expect(sent).toEqual([]);
+      vi.restoreAllMocks();
+    }
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      if (url.origin === STORE) {
+        expect(init?.signal).toBeInstanceOf(AbortSignal);
+        return new Response("", { status: 404 });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    expect(await exports.BidCards.charge(CHARGE)).toMatchObject({ ok: false, reason: "seller" });
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats a 4xx Connect account lookup as a seller refusal and a 5xx or 429 lookup as a retry", async () => {
+    for (const boundStatus of [403, 404]) {
+      const sent = stripe({ boundStatus });
+      expect(await exports.BidCards.charge(CHARGE)).toMatchObject({ ok: false, reason: "seller" });
+      expect(sent.filter((s) => s.url.includes("/v1/payment_"))).toEqual([]);
+      vi.restoreAllMocks();
+    }
+    for (const boundStatus of [429, 503]) {
+      const sent = stripe({ boundStatus });
+      expect(await exports.BidCards.charge(CHARGE)).toEqual({ ok: false, retry: true });
+      expect(sent.filter((s) => s.url.includes("/v1/payment_"))).toEqual([]);
+      vi.restoreAllMocks();
+    }
   });
 });
 
