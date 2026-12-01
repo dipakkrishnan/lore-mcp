@@ -249,6 +249,36 @@ describe("forget", () => {
     expect((await mac.opened(id)).map((item) => item.plain.content)).toEqual(["mine"]);
     expect(await mac.collect(other.id)).toEqual([]);
   });
+
+  it("keeps a sealed forget tombstone when the Mac confirms the waiting item concurrently", async () => {
+    const { id, token, agent } = await setup();
+    await agent.store(memory({ key: "k" }));
+    const [collected] = await mac.collect(id);
+    // Simulate the Mac confirming between Inbox.write's SELECT and its batch.
+    let armed = false;
+    const racingDb = new Proxy(env.LORE_DB, {
+      get(target, prop) {
+        if (prop === "batch") {
+          return async (statements: D1PreparedStatement[]) => {
+            if (armed) {
+              armed = false;
+              await mac.confirm([collected]);
+            }
+            return target.batch(statements);
+          };
+        }
+        const value: unknown = Reflect.get(target, prop, target);
+        return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      }
+    });
+    const inFlight = (await Inbox.open(racingDb, id, token.slice(`lore_agent_${id}_`.length))) as Inbox;
+    armed = true;
+    expect(await inFlight.forget("k")).toEqual({ forgotten: true });
+    expect(armed).toBe(false);
+    expect(await mac.opened(id)).toMatchObject([{ id: collected.id, state: "forgotten", plain: { key: "k", forget: true } }]);
+    const row = await env.LORE_DB.prepare("SELECT state, received_at FROM inbox WHERE id = ?").bind(collected.id).first();
+    expect(row).toEqual({ state: "forgotten", received_at: null });
+  });
 });
 
 describe("limits", () => {

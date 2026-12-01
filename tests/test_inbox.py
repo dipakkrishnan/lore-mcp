@@ -141,6 +141,50 @@ class OwnerSideTest(NodeCase):
         state = self.call(key, "stored", keys=["never-saved"])["structuredContent"]
         self.assertEqual(state["keys"][0]["state"], "forgotten")
 
+    def test_items_paginates_past_a_page_boundary_including_same_timestamp(
+        self,
+    ) -> None:
+        inbox = Inbox()
+        agent = inbox.mint("Grok", "grok").agent.id
+        assert inbox.keys
+        pub = raw(inbox.keys.public_key)
+        rows = []
+        for i in range(205):
+            item_id = f"{i:032x}"
+            # Put a timestamp tie right across the 200-item boundary.
+            saved_at = (
+                "2026-10-16T00:00:00.000Z"
+                if 198 <= i <= 202
+                else f"2026-10-16T00:{i // 60:02d}:{i % 60:02d}.000Z"
+            )
+            payload = json.dumps({"title": f"T{i}", "content": f"C{i}"}).encode()
+            rows.append(
+                (
+                    item_id,
+                    agent,
+                    f"{i:064x}",
+                    "waiting",
+                    seal(pub, item_id, payload),
+                    saved_at,
+                )
+            )
+        with self.d1.connect() as db:
+            db.executemany(
+                "INSERT INTO inbox (id, agent, key_hash, state, sealed, saved_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+        first = inbox.items(agent)
+        self.assertEqual(len(first), 200)
+        second = inbox.items(agent, after=(first[-1].saved_at, first[-1].id))
+        self.assertEqual(len(second), 5)
+        self.assertEqual(
+            inbox.items(agent, after=(second[-1].saved_at, second[-1].id)), []
+        )
+        seen = [item.id for item in first + second]
+        self.assertEqual(len(seen), 205)
+        self.assertEqual(len(set(seen)), 205)
+
     def test_an_item_that_opens_to_nonsense_is_refused(self) -> None:
         inbox = Inbox()
         inbox.mint("Grok", "grok")

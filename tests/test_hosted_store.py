@@ -177,4 +177,24 @@ class InboxTest(HostedCase):
     def test_a_refused_statement_is_the_inboxs_error(self) -> None:
         self.claim()
         with self.assertRaisesRegex(InboxError, "reading your agents failed: no such"):
-            Inbox().agents()
+            Inbox._run("SELECT * FROM no_such_table;", "reading your agents failed")
+
+    def test_after_key_loss_recovery_existing_agents_can_still_be_listed_read_and_revoked(
+        self,
+    ) -> None:
+        self.claim()
+        with Store() as store:
+            connected = Agents(store).connect("Claude", "claude")
+        source = str(connected["source"])
+        agent_id = source.removeprefix("agent-")
+        # Lose the hosted owner key: re-claiming hits 409 and starts a fresh empty store.
+        hosted.Credentials().forget()
+        self.claim()
+        inbox = Inbox()
+        self.assertEqual(inbox.agents(), [])
+        self.assertEqual(inbox.items(agent_id), [])
+        with self.assertRaisesRegex(InboxError, "no connected agent"):
+            inbox.rotate(agent_id)
+        with Store() as store:
+            removed = Agents(store).revoke(source, delete=False)
+        self.assertTrue(removed["removed"])

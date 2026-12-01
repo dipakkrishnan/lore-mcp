@@ -1449,14 +1449,20 @@ def bids_match() -> int:
     board = sys.stdin.read(BOARD_BYTES + 1)
     if len(board) > BOARD_BYTES:
         raise ValueError("the bids board is too big to read")
+    parsed = json.loads(board)
+    if not isinstance(parsed, dict):
+        raise ValueError("the bids board must be a JSON object")
+    raw_bids = parsed.get("bids", [])
+    if not isinstance(raw_bids, list):
+        raise ValueError("the bids board's bids must be a JSON list")
     bids: list[OpenBid] = []
-    for bid in json.loads(board).get("bids", [])[:BIDS_AT_MOST]:
+    for bid in raw_bids[:BIDS_AT_MOST]:
         try:
             bids.append(OpenBid.model_validate(bid))
         except ValidationError:
             continue  # one bid the board shows oddly never hides the rest
     with Store() as store:
-        print(json.dumps(BidMatcher(store).matches(bids)))
+        print(json.dumps(BidMatcher(store).matches(bids), allow_nan=False))
     return 0
 
 
@@ -2218,7 +2224,7 @@ def publication_draft(file: str) -> int:
         for_sale = store.list_publications(active_only=True)
     candidates = []
     for candidate in _validated_candidates(text):
-        if repeated := _repeats(candidate, for_sale):
+        if not candidate.bid and (repeated := _repeats(candidate, for_sale)):
             warn(
                 f"Skipped “{candidate.title}”: it repeats “{repeated.title}”, "
                 "already for sale. Draft something that piece doesn't cover."

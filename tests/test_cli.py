@@ -1936,6 +1936,15 @@ class PublicationApplyTest(LoreTestCase):
                     }
                 )
             )
+        # Answering a bid from a memory that already has a standing piece is not a repeat.
+        bid_draft = self.drafted(
+            {
+                "title": "Prove the real request path before calling a product ready",
+                "bid": "k3v9q2m7xa",
+            }
+        )
+        self.assertEqual(len(bid_draft), 1)
+        self.assertEqual(bid_draft[0]["bid"], "k3v9q2m7xa")
 
     def test_nothing_is_staged_until_something_is_drafted(self) -> None:
         with captured() as out:

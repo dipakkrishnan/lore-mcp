@@ -40,14 +40,16 @@ export class SqlKv {
   }
 
   /** Keys in order from `cursor`, which is the last key of the page before. */
-  async list({ prefix = "", limit = LIST_LIMIT, cursor = "" }: { prefix?: string; limit?: number; cursor?: string } = {}) {
+  async list({ prefix, limit = LIST_LIMIT, cursor }: { prefix?: string | null; limit?: number; cursor?: string | null } = {}) {
     this.live();
+    const pref = prefix ?? "";
+    const from = cursor ?? "";
     const size = Math.min(Math.max(limit, 1), LIST_LIMIT);
     const rows = this.sql
       .exec<Listed>(
         "SELECT key, expires, metadata FROM oauth_kv WHERE substr(key, 1, length(?1)) = ?1 AND key > ?2 ORDER BY key LIMIT ?3",
-        prefix,
-        cursor,
+        pref,
+        from,
         size + 1
       )
       .toArray();

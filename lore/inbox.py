@@ -51,6 +51,7 @@ agent TEXT, created_at TEXT NOT NULL, expires_at TEXT NOT NULL);
 """
 # A received forget keeps its state, so what is still owed is what still has a payload.
 OWED = "state IN ('waiting','forgotten') AND sealed IS NOT NULL"
+PAGE = 200
 AGENTS = (
     "SELECT a.id, a.name, a.app, a.created_at, a.last_saved_at, a.saved, "
     "a.revoked_at IS NOT NULL AS revoked, (SELECT count(*) FROM inbox i "
@@ -232,7 +233,7 @@ class Inbox:
         """A new key for the same agent, so its memories keep their provenance."""
         _, token, hashed = self._token(agent)
         rows = self._run(
-            f"UPDATE agents SET token_hash = {_quote(hashed)} "
+            f"{SCHEMA}UPDATE agents SET token_hash = {_quote(hashed)} "
             f"WHERE id = {_quote(agent)} AND revoked_at IS NULL;\n"
             f"{AGENTS} WHERE a.id = {_quote(agent)} AND a.revoked_at IS NULL;",
             "making a new key failed",
@@ -243,7 +244,7 @@ class Inbox:
 
     def revoke(self, agent: str) -> None:
         self._run(
-            f"UPDATE agents SET revoked_at = coalesce(revoked_at, {_quote(_now())}) "
+            f"{SCHEMA}UPDATE agents SET revoked_at = coalesce(revoked_at, {_quote(_now())}) "
             f"WHERE id = {_quote(agent)};",
             "disconnecting the agent failed",
         )
@@ -251,7 +252,7 @@ class Inbox:
     def agents(self) -> list[Agent]:
         return [
             Agent.model_validate(row)
-            for row in self._run(f"{AGENTS};", "reading your agents failed")
+            for row in self._run(f"{SCHEMA}{AGENTS};", "reading your agents failed")
         ]
 
     def waiting(self) -> tuple[dict[str, int], list[SignIn]]:
@@ -269,13 +270,20 @@ class Inbox:
             [SignIn.model_validate(row) for row in asked],
         )
 
-    def items(self, agent: str) -> list[Sealed]:
+    def items(self, agent: str, after: tuple[str, str] | None = None) -> list[Sealed]:
+        cursor = ""
+        if after is not None:
+            saved_at, item_id = after
+            cursor = (
+                f" AND (saved_at > {_quote(saved_at)} "
+                f"OR (saved_at = {_quote(saved_at)} AND id > {_quote(item_id)}))"
+            )
         return [
             Sealed.model_validate(row)
             for row in self._run(
-                "SELECT id, agent, state, sealed, saved_at FROM inbox "
-                f"WHERE agent = {_quote(agent)} AND {OWED} "
-                "ORDER BY saved_at LIMIT 200;",
+                f"{SCHEMA}SELECT id, agent, state, sealed, saved_at FROM inbox "
+                f"WHERE agent = {_quote(agent)} AND {OWED}{cursor} "
+                f"ORDER BY saved_at, id LIMIT {PAGE};",
                 "collecting saves failed",
             )
         ]
@@ -295,15 +303,17 @@ class Inbox:
         """Drop the payloads the library now holds. Only the version collected goes:
         a save made since then waits for the next collection."""
         now = _quote(_now())
-        self._run(
-            "".join(
-                "UPDATE inbox SET state = CASE state WHEN 'forgotten' THEN 'forgotten' "
-                f"ELSE 'received' END, sealed = NULL, received_at = {now} "
-                f"WHERE id = {_quote(item.id)} AND saved_at = {_quote(item.saved_at)};\n"
-                for item in items
-            ),
-            "confirming saves failed",
-        )
+        for start in range(0, len(items), PAGE):
+            batch = items[start : start + PAGE]
+            self._run(
+                "".join(
+                    "UPDATE inbox SET state = CASE state WHEN 'forgotten' THEN 'forgotten' "
+                    f"ELSE 'received' END, sealed = NULL, received_at = {now} "
+                    f"WHERE id = {_quote(item.id)} AND saved_at = {_quote(item.saved_at)};\n"
+                    for item in batch
+                ),
+                "confirming saves failed",
+            )
 
     @classmethod
     def unseal(cls, private_key: str, item_id: str, sealed: str) -> bytes:

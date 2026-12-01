@@ -386,6 +386,80 @@ class ReadTest(AgentCase):
         self.assertEqual((read["errors"], read["added"]), (1, 0))
         self.assertEqual(self.json("agents", "waiting")["waiting"], 1)
 
+    def test_undecryptable_head_past_200_rows_does_not_starve_newer_saves(self) -> None:
+        from datetime import timedelta, timezone
+
+        agent_id = self.handed["agent"]["id"]
+        base = datetime.now(timezone.utc) - timedelta(hours=1)
+        with sqlite3.connect(self.d1.path) as db:
+            db.executemany(
+                "INSERT INTO inbox (id, agent, key_hash, state, sealed, saved_at) "
+                "VALUES (?, ?, ?, 'waiting', 'AAAA', ?)",
+                [
+                    (
+                        f"bad{i:029x}",
+                        agent_id,
+                        f"{i:064x}",
+                        (base + timedelta(seconds=i))
+                        .isoformat(timespec="milliseconds")
+                        .replace("+00:00", "Z"),
+                    )
+                    for i in range(201)
+                ],
+            )
+        self.save(
+            self.key,
+            {"title": "Good 1", "content": "first valid save"},
+            {"title": "Good 2", "content": "second valid save"},
+        )
+        read = self.read()
+        self.assertEqual((read["added"], read["errors"]), (2, 201))
+        self.assertEqual(
+            self.memories(self.source),
+            {"Good 1": "first valid save", "Good 2": "second valid save"},
+        )
+        self.assertEqual(self.json("agents", "waiting")["waiting"], 201)
+
+    def test_revoke_keep_drains_more_than_200_waiting_items(self) -> None:
+        from base64 import urlsafe_b64decode
+
+        from fixtures.inbox import seal
+
+        inbox = Inbox()
+        assert inbox.keys
+        pub = urlsafe_b64decode(
+            inbox.keys.public_key + "=" * (-len(inbox.keys.public_key) % 4)
+        )
+        agent_id = self.handed["agent"]["id"]
+        rows = []
+        for i in range(205):
+            item_id = f"{i:032x}"
+            payload = json.dumps(
+                {"title": f"Item {i}", "content": f"Content {i}"}
+            ).encode()
+            rows.append(
+                (
+                    item_id,
+                    agent_id,
+                    f"{i:064x}",
+                    "waiting",
+                    seal(pub, item_id, payload),
+                    f"2026-10-01T00:{i // 60:02d}:{i % 60:02d}.000Z",
+                )
+            )
+        with sqlite3.connect(self.d1.path) as db:
+            db.executemany(
+                "INSERT INTO inbox (id, agent, key_hash, state, sealed, saved_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+        removed = self.json("agents", "revoke", self.source, "--keep")
+        self.assertEqual(
+            removed, {"name": self.source, "removed": True, "memories": {"kept": 205}}
+        )
+        with Store() as store:
+            self.assertEqual(store.source_counts().get(self.source), 205)
+
     def test_a_new_key_hands_over_the_count_that_only_its_own_saves_raise(
         self,
     ) -> None:
