@@ -604,7 +604,8 @@ class MemoryPage {
     }
     if (first?.at) prop("Saved", when(first.at));
     prop("Topic", s.library.items.find((item) => item.id === memory.id)?.project_label || memory.project || "Unsorted");
-    if (drafted && typeof s.pricing.publication_usd === "number") prop("Price", dollars(s.pricing.publication_usd));
+    const each = storePrice(s);
+    if (drafted && each !== null) prop("Price", dollars(each));
     prop("Updated", when(memory.updated_at));
     if (kept) list.append(...kept.children);
     side.append(list);
@@ -727,8 +728,8 @@ function runState(text, tone = "off") {
   return node;
 }
 
-/** Under a day old: anything unfinished from before that is history, not something to act on. @param {string} iso */
-const recent = (iso) => Date.now() - new Date(iso).getTime() < 86_400_000;
+/** Under a day old: anything unfinished from before that is history, not something to act on. @param {string} iso @param {number} [now] */
+const recent = (iso, now = Date.now()) => now - new Date(iso).getTime() < 86_400_000;
 
 /** A date with no time of day is that calendar day here, not midnight in London. @param {string} iso */
 function when(iso) {
@@ -742,11 +743,9 @@ const RUN_STATES = { running: "Running", succeeded: "Done", failed: "Failed", in
 /** Job kinds with an agent thread behind them, keyed to the task that thread belongs to. Synthesis and push are plain CLI runs with no owner-facing conversation, so a Recent-runs row for either stays non-interactive. @type {Partial<Record<JobItem["kind"], AgentTask>>} */
 const JOB_TASK = { capture: "capture", deploy: "deploy" };
 
-/** Recent owner runs, newest first, the same run again and again as one row. Absent when the installed CLI predates them.
- * @param {Snapshot} s */
-function recentRuns(s) {
-  if (!s.jobs) return null;
-  const all = s.jobs.items;
+/** Activity's runs from the job log, newest first: the same run again and again (same kind, state, title and summary,
+ * one after another) as one entry with a count. @param {JobItem[]} all */
+function activityRuns(all) {
   /** @type {Array<{item: JobItem, summary: string, times: number}>} */
   const runs = [];
   all.forEach((item, index) => {
@@ -755,27 +754,46 @@ function recentRuns(s) {
     if (last && last.item.kind === item.kind && last.item.status === item.status && last.item.title === item.title && last.summary === summary) last.times++;
     else runs.push({ item, summary, times: 1 });
   });
+  return runs;
+}
+
+/** What one Activity row says: its label, its detail line, its state as a word and a tone, and the thread it opens, if
+ * any. A plain success has nothing more to show than the row already does; a run still going, or one that went wrong
+ * today, opens its thread when there is one. Older than that, it is history.
+ * @param {{item: JobItem, summary: string, times: number}} run @param {number} [now] */
+function activityRow({ item, summary, times }, now = Date.now()) {
+  const detail = [summary, when(item.started_at), times > 1 ? `${times} times` : ""].filter(Boolean).join(" · ");
+  const label = item.title?.trim() || RUN_LABELS[item.kind] || item.kind;
+  const state = RUN_STATES[item.status] ?? item.status;
+  /** @type {"ok" | "attention" | "off"} */
+  const tone = item.status === "running" ? "ok" : item.status === "failed" ? "attention" : "off";
+  const task = item.status === "running" || (item.status !== "succeeded" && recent(item.finished_at ?? item.started_at, now)) ? JOB_TASK[item.kind] : undefined;
+  return { label, detail, state, tone, task };
+}
+
+/** Recent owner runs, newest first, the same run again and again as one row. Absent when the installed CLI predates them.
+ * @param {Snapshot} s */
+function recentRuns(s) {
+  if (!s.jobs) return null;
+  const runs = activityRuns(s.jobs.items);
   if (!runs.length) return null;
-  return section("Activity", card(runs.slice(0, 6).map(({ item, summary, times }) => {
-    const detail = [summary, when(item.started_at), times > 1 ? `${times} times` : ""].filter(Boolean);
-    const label = item.title?.trim() || RUN_LABELS[item.kind] || item.kind;
-    const status = runState(RUN_STATES[item.status] ?? item.status, item.status === "running" ? "ok" : item.status === "failed" ? "attention" : "off");
-    // A plain success has nothing more to show than this row already does; a run still going, or one that went wrong
-    // today, opens its thread when there is one. Older than that, it is history.
-    const task = item.status === "running" || (item.status !== "succeeded" && recent(item.finished_at ?? item.started_at)) ? JOB_TASK[item.kind] : undefined;
-    if (!task) return row(label, detail.join(" · "), status, false);
+  return section("Activity", card(runs.slice(0, 6).map((run) => {
+    const { item } = run;
+    const { label, detail, state, tone, task } = activityRow(run);
+    const status = runState(state, tone);
+    if (!task) return row(label, detail, status, false);
     const node = el("div", "row");
     const open = el("button", "task-link");
     open.type = "button";
     const text = el("div", "t");
-    text.append(el("b", "sans", label), el("span", "", detail.join(" · ")));
+    text.append(el("b", "sans", label), el("span", "", detail));
     open.append(text, status);
     // A job whose owning session never reached a terminal state (e.g. it was
     // conceded by reap_jobs, or the app restarted) has no entry in taskItems.
     // Without this, openTask falls back to null and the header fabricates
     // "Working · Starting" for a row the owner just saw chipped Failed/Unfinished.
     /** @type {TaskRecord} */
-    const fallback = { version: 1, kind: task, title: label, state: item.status === "running" ? "working" : "stopped", phase: RUN_STATES[item.status] ?? item.status, updatedAt: item.finished_at ?? item.started_at };
+    const fallback = { version: 1, kind: task, title: label, state: item.status === "running" ? "working" : "stopped", phase: state, updatedAt: item.finished_at ?? item.started_at };
     open.addEventListener("click", () => void openTask(task, undefined, fallback));
     node.append(open);
     return node;
@@ -793,10 +811,26 @@ function pushDetail(items, index) {
   return `${item.count} publication${item.count === 1 ? "" : "s"} on your store${change}`;
 }
 
-/** Online for the owner's agents only is not live: nothing is for sale (XC-069). @param {Snapshot["node"]} node */
+/** APP-183: how the store stands, worked out once for every screen: its word, the tone of its pill, and whether it takes
+ * play money. Online for the owner's agents only is not live: nothing is for sale (XC-069). An unknown network is not
+ * the test one. @param {Pick<Snapshot, "node">} s @returns {{label: string, tone: "ok" | "attention" | "", test: boolean}} */
+function storeStatus(s) {
+  const { live, selling } = s.node;
+  const label = live.state === "online" ? (selling === false ? "Online" : "Live") : live.state === "unreachable" ? "Offline" : "Not set up";
+  return { label, tone: live.state === "online" ? "ok" : live.state === "unreachable" ? "attention" : "", test: live.network === TEST_NETWORK };
+}
+
+/** @param {Snapshot["node"]} node */
 function nodeLabel(node) {
-  const state = node.live.state;
-  return state === "online" ? (node.selling === false ? "Online" : "Live") : state === "unreachable" ? "Offline" : "Not set up";
+  return storeStatus({ node }).label;
+}
+
+/** APP-183: the one price per piece every screen shows: what the owner saved, which the store sells at once any update
+ * goes out, or, with nothing saved, what the store charges. Null when neither is known. @param {Snapshot} s */
+function storePrice(s) {
+  const saved = s.pricing.publication_usd;
+  const live = s.node.live.price_usd;
+  return typeof saved === "number" ? saved : typeof live === "number" ? live : null;
 }
 
 /** @param {string | null} network */
@@ -903,12 +937,19 @@ function provenanceLine(memory) {
   return node;
 }
 
+/** What Today's next step turns on besides the snapshot: the renderer's own state, gathered so the rule can be run on
+ * any (APP-268). */
+function stepState() {
+  return { pushOffer, pushing, busy, candidates, extraDrafts, taskItems };
+}
+/** @typedef {ReturnType<typeof stepState>} StepState */
+
 /** The one thing to do next, by the first stage that applies: a store in trouble, changes not live yet, drafts to
  * approve (the drafts themselves are the step), memories with nothing to sell, then no agent or app at all. None while
  * the store is being opened, repaired or updated.
- * @param {Snapshot} s @returns {{ mark: keyof typeof STEP_ICONS, label: string, detail: string, action: string, run: () => void } | "drafts" | null} */
-function nextStep(s) {
-  if (pushOffer || pushing || underWay("deploy")) return null;
+ * @param {Snapshot} s @param {StepState} [state] @returns {{ mark: keyof typeof STEP_ICONS, label: string, detail: string, action: string, run: () => void } | "drafts" | null} */
+function nextStep(s, state = stepState()) {
+  if (state.pushOffer || state.pushing || underWay("deploy", state)) return null;
   if (s.node.url && s.node.live.state === "unreachable") return { mark: "store", label: "Your store isn't responding", detail: "Buyers and your agents can't reach it right now. Lore can find out why and bring it back.", action: "Fix it", run: resume("deploy", () => startDeploy(STORE_FIX)) };
   const waiting = unpushed(s);
   const stale = stalePrice(s);
@@ -919,17 +960,17 @@ function nextStep(s) {
   }
   const approved = s.publications.counts.active;
   if (approved && !forSale(s)) return { mark: "store", label: `${plural(approved, "approved piece")} ${approved === 1 ? "isn't" : "aren't"} on sale yet`, detail: "Open your store to sell it. Pick a price and where payments go.", action: "Open your store", run: resume("deploy", () => startDeploy()) };
-  if (candidates.length || extraDrafts.length) return "drafts";
-  const drafting = taskItems.some((item) => item.kind === "publish" && item.state !== "done");
+  if (state.candidates.length || state.extraDrafts.length) return "drafts";
+  const drafting = state.taskItems.some((item) => item.kind === "publish" && item.state !== "done");
   // An open publish thread is the step itself, under Unfinished.
   if (s.library.counts.private && !approved) return drafting ? null : { mark: "sell", label: "Turn what you know into something to sell", detail: "Lore drafts up to three pieces from your memories. You approve each one.", action: "Start", run: resume("publish", () => startPublish()) };
   if (!s.library.sources.some((source) => source.connector || source.enabled)) return { mark: "connect", label: "Connect the AI you talk to most", detail: "Grok Bot, ChatGPT or Claude saves what it learns about you. It stays private until you approve a piece.", action: "Connect", run: () => { show("connectors"); new AgentSetup().open(); } };
   return null;
 }
 
-/** Whether the agent is at work on a thread of this kind. @param {AgentTask} kind */
-function underWay(kind) {
-  return busy === kind || taskItems.some((item) => item.kind === kind && item.state === "working");
+/** Whether the agent is at work on a thread of this kind. @param {AgentTask} kind @param {Pick<StepState, "busy" | "taskItems">} [state] */
+function underWay(kind, state = { busy, taskItems }) {
+  return state.busy === kind || state.taskItems.some((item) => item.kind === kind && item.state === "working");
 }
 
 /** A step's action: back into its thread while that thread is at work, so a second click never sends a second prompt.
@@ -2362,8 +2403,9 @@ function stalePrice(s) {
 /** The one editor for what a buyer pays: the price per piece and, from a CLI that has them, its free copies. */
 function openPriceSheet() {
   const pricing = snapshot?.pricing;
+  const each = snapshot ? storePrice(snapshot) : null;
   const form = new FormSheet("Price");
-  const amount = form.field("Price per piece", { inputMode: "decimal", placeholder: "0.01", ariaLabel: "Price per publication in US dollars", value: typeof pricing?.publication_usd === "number" ? String(pricing.publication_usd) : "" }, "$");
+  const amount = form.field("Price per piece", { inputMode: "decimal", placeholder: "0.01", ariaLabel: "Price per publication in US dollars", value: each === null ? "" : String(each) }, "$");
   const copies = typeof pricing?.free_copies === "number" ? form.field("Free copies", { inputMode: "numeric", ariaLabel: "Free copies of each piece", value: String(pricing.free_copies) }) : null;
   form.group("", [amount.row, ...(copies ? [copies.row] : [])]);
   form.note("Buyers pay this for each piece, by card or through their AI agent.");
@@ -2379,13 +2421,23 @@ function openPriceSheet() {
 
 const WHOLE_COPIES = "Free copies has to be a whole number, zero or more";
 
+/** What the price sheet's entries come to, or why they are refused: a price above zero, and whole free copies when the
+ * CLI has them. @param {string} raw @param {string} [rawCopies] Absent when the CLI predates free copies.
+ * @returns {{amount: number, copies: number | null} | {refused: string}} */
+function priceEntry(raw, rawCopies) {
+  const amount = parsePrice(raw);
+  if (amount === null) return { refused: `${ABOVE_ZERO}. Free is a real choice, but you make it when you open your store.` };
+  const copies = rawCopies === undefined ? null : Number(rawCopies.trim());
+  if (copies !== null && (!rawCopies?.trim() || !Number.isInteger(copies) || copies < 0)) return { refused: `${WHOLE_COPIES}.` };
+  return { amount, copies };
+}
+
 /** Save what the price sheet says; a refusal is thrown, so the sheet says it in place. @param {string} raw
  * @param {string} [rawCopies] Absent when the CLI predates free copies. */
 async function savePrice(raw, rawCopies) {
-  const amount = parsePrice(raw);
-  if (amount === null) throw new Error(`${ABOVE_ZERO}. Free is a real choice, but you make it when you open your store.`);
-  const copies = rawCopies === undefined ? null : Number(rawCopies.trim());
-  if (copies !== null && (!rawCopies?.trim() || !Number.isInteger(copies) || copies < 0)) throw new Error(`${WHOLE_COPIES}.`);
+  const entry = priceEntry(raw, rawCopies);
+  if ("refused" in entry) throw new Error(entry.refused);
+  const { amount, copies } = entry;
   const before = snapshot?.pricing;
   const newCopies = copies !== null && copies !== before?.free_copies;
   pushOffer = false;
@@ -2559,8 +2611,8 @@ class InventoryView {
 
   /** @param {Snapshot} s @param {InventoryRow} row */
   row(s, row) {
-    const each = dollars(s.pricing.publication_usd ?? 0);
-    const cost = typeof s.pricing.publication_usd === "number" ? each : "";
+    const each = storePrice(s);
+    const cost = each === null ? "" : dollars(each);
     const setPrice = /** @type {[string, () => void]} */ (["Set price", openPriceSheet]);
     // Its mark names where it came from on hover; nothing on record reads as unknown, not as Lore's.
     const sources = row.from?.sources ?? [];
@@ -2737,10 +2789,11 @@ class Unseen {
     this.#showing.clear();
   }
 
-  /** Mark a row New while its memory is, and watch for it on screen. @param {HTMLElement} row @param {number} id */
+  /** Mark a row New while its memory is, and watch for it on screen. The mark sits beside the title, not inside it, so a
+   * title cut short by its ellipsis never cuts the mark off with it (APP-270). @param {HTMLElement} row @param {number} id */
   watch(row, id) {
     if (!this.fresh(id)) return row;
-    row.querySelector(".say")?.append(el("span", "new-mark", "New"));
+    row.querySelector(".say")?.after(el("span", "new-mark", "New"));
     if (!this.seen.has(id)) {
       row.dataset.memory = String(id);
       this.#observer.observe(row);
@@ -3409,8 +3462,8 @@ function cardWay(s) {
 /** The card minimum, when Stripe is connected and the price is under it; null otherwise. @param {Snapshot} s */
 function cardMinimum(s) {
   if (!cards || cards instanceof Error || !(cards.account || cards.ready)) return null;
-  const amount = s.pricing.publication_usd;
-  return typeof amount === "number" && amount >= cards.minimum_usd ? null : cards.minimum_usd;
+  const amount = storePrice(s);
+  return amount !== null && amount >= cards.minimum_usd ? null : cards.minimum_usd;
 }
 
 /** Get paid → To your wallet: agents can also pay the wallet the store names directly. @param {Snapshot} s */
@@ -3441,8 +3494,9 @@ function freeCopies(count) {
 
 /** Settings → Your store → Price: the one number, its free copies, and the one way to change both. @param {Snapshot} s */
 function priceSetting(s) {
-  const set = typeof s.pricing.publication_usd === "number";
-  const value = set ? [`${price(s.pricing.publication_usd)} per piece`, freeCopies(s.pricing.free_copies)].filter(Boolean).join(" · ") : "Not set";
+  const each = storePrice(s);
+  const set = each !== null;
+  const value = set ? [`${price(each)} per piece`, freeCopies(s.pricing.free_copies)].filter(Boolean).join(" · ") : "Not set";
   const detail = el("span");
   detail.append(el("span", "", "What buyers pay for each piece, by card or through their AI agent."));
   const minimum = cardMinimum(s);
@@ -3454,7 +3508,6 @@ function priceSetting(s) {
 
 /** Settings → Your store → Address: where buyers find the store, whether it answers, and one way to open it. @param {Snapshot} s */
 function addressRow(s) {
-  const live = s.node.live;
   if (!s.node.url) return row("Address", "Where buyers find your pieces once your store opens.", cell(pill("Not open"), button("Open your store", "secondary", () => void startDeploy())), false);
   const home = s.node.url.replace(/\/mcp$/, "");
   const detail = el("span", "address");
@@ -3463,7 +3516,8 @@ function addressRow(s) {
   if (console) detail.append(outLink("Hosted on Cloudflare ↗", console, "quiet-link"));
   const newer = storeUpdate(s);
   if (newer) detail.append(newer.note);
-  return row("Address", detail, cell(pill(nodeLabel(s.node), live.state === "online" ? "ok" : live.state === "unreachable" ? "attention" : ""), ...(newer ? [newer.update] : []), ...(s.node.selling === false ? [button("Open your store", "secondary", () => void startDeploy())] : []), outLink("Open ↗", home)), false);
+  const status = storeStatus(s);
+  return row("Address", detail, cell(pill(status.label, status.tone), ...(newer ? [newer.update] : []), ...(s.node.selling === false ? [button("Open your store", "secondary", () => void startDeploy())] : []), outLink("Open ↗", home)), false);
 }
 
 /** APP-231: a newer store from Lore, offered quietly where the store shows, never as a step: a short line, and an
@@ -4629,10 +4683,14 @@ function openAgent(source) {
   }
 }
 
+/** What the FAQ says a buyer pays, from the price the owner has set, if any. @param {number | null} usd */
+function faqPrice(usd) {
+  return `Your price. ${typeof usd === "number" ? `Yours is ${price(usd)} a publication, set on For Sale.` : "You set what a publication costs on For Sale, before your store opens."}`;
+}
+
 /** FAQ: what Lore does, then how the money works, in the order a first-time owner asks. Every
  * answer states the mechanism as it is; no earnings figure the ledger cannot show. @param {Snapshot} s */
 function renderFaq(s) {
-  const prices = typeof s.pricing.publication_usd === "number" ? `Yours is ${price(s.pricing.publication_usd)} a publication, set on For Sale.` : "You set what a publication costs on For Sale, before your store opens.";
   /** @param {string} question @param {string | HTMLElement} answer */
   const qa = (question, answer) => row(question, answer, undefined, true);
   const buyerGuide = el("span");
@@ -4646,7 +4704,7 @@ function renderFaq(s) {
     ])),
     section("Getting paid", card([
       qa("Who buys?", "AI agents in the middle of a task, and people who find your store page. They read your short descriptions and samples for free, and pay to read the full piece."),
-      qa("What does a buyer pay?", `Your price. ${prices}`),
+      qa("What does a buyer pay?", faqPrice(storePrice(s))),
       qa("How do I get paid?", "By card: Stripe pays you out to your bank. Set it up in Settings → Get paid. Agents can also pay a wallet you control directly. Either way, Lore never holds your money."),
       qa("How do buyers find me?", "Once your store is open, list it from Settings. Agents that use the Lore marketplace will see it.")
     ])),
@@ -4662,7 +4720,6 @@ function renderFaq(s) {
 
 /** @param {Snapshot} s */
 function renderSettings(s) {
-  const live = s.node.live;
   // What Lore has run for the owner (store updates, readings, tasks) is a log, not an automation, so it sits last here.
   const runs = recentRuns(s);
   const path = el("span", "mono path", s.home.replace(/^\/Users\/[^/]+/, "~"));
@@ -4695,7 +4752,7 @@ function renderSettings(s) {
         ? [row("Paid answers", "Buyers' agents can ask you a question and pay for each answer.", cell(el("span", "value", `${price(s.pricing.answer_usd)} per answer`)), false)]
         : []),
       // Stores open on real money; only one opened before that sits on the test network.
-      ...(live.network === TEST_NETWORK
+      ...(storeStatus(s).test
         ? [row("Test payments", "Your store takes play money while it's on the test network. Switch when you want real buyers paying real money.", cell(pill("Test"), button("Switch to real payments", "secondary", () => void startDeploy(REAL_MONEY))), false)]
         : []),
       ...marketplaceRow(s)
@@ -4747,11 +4804,19 @@ function updateRow(u) {
   return row(`Lore ${u.version}`, detail, cell(...trailing), false);
 }
 
+/** The Update button's state for where this copy stands: shown only when there is a newer Lore to move to, saying what
+ * a click does. @param {AppUpdate} next */
+function updateButton(next) {
+  return {
+    hidden: !(next.state === "ready" || (next.state === "outside" && next.newer)),
+    title: next.state === "ready" ? "Lore restarts with the new version" : "Move Lore to Applications to update"
+  };
+}
+
 /** The button at the top of the window, shown only when there is a newer Lore to move to. @param {AppUpdate} next */
 function showUpdate(next) {
   appUpdate = next;
-  updateBtn.hidden = !(next.state === "ready" || (next.state === "outside" && next.newer));
-  updateBtn.title = next.state === "ready" ? "Lore restarts with the new version" : "Move Lore to Applications to update";
+  Object.assign(updateBtn, updateButton(next));
   if (view === "settings") render();
 }
 
@@ -5046,13 +5111,20 @@ function render() {
   renderAccount();
 }
 
+/** What the workspace menu's first line says, and whether Sign out is offered: who is signed in and how the store stands.
+ * @param {AgentStatus | null} status @param {Snapshot | null} s */
+function accountState(status, s) {
+  const credential = status?.credentials[0] ?? null;
+  const [name] = provider(credential);
+  const store = s?.node.url ? ` · Store ${storeStatus(s).label.toLowerCase()}` : "";
+  return { line: credential ? `Signed in with ${name}${store}` : "Not signed in", signOut: Boolean(credential) };
+}
+
 /** The workspace menu at the top of the sidebar: who is signed in and how the store stands, over Settings, help and sign-out. */
 function renderAccount() {
-  const credential = auth?.credentials[0];
-  const [name] = provider(credential);
-  const store = snapshot?.node.url ? ` · Store ${nodeLabel(snapshot.node).toLowerCase()}` : "";
-  accountLine.textContent = credential ? `Signed in with ${name}${store}` : "Not signed in";
-  signOutBtn.hidden = !credential;
+  const { line, signOut } = accountState(auth, snapshot);
+  accountLine.textContent = line;
+  signOutBtn.hidden = !signOut;
 }
 
 /** Memories and For Sale became Inventory's tabs, and Automations a section of Settings; anything that still asks for
@@ -5119,13 +5191,26 @@ function say(text, owner = false, stopped = false) {
  * @type {Array<{text: string, attention: boolean, action?: NoticeAction, key?: string}>} */
 const notices = [];
 
+/** @typedef {typeof notices[number]} Notice */
+
+/** `items` with one more notice: a success replaces the plain successes before it, and plain notices (those without a
+ * key) stay at most three, the oldest leaving first; a notice told once, with a key, is left alone. @param {Notice[]} items @param {Notice} notice */
+function withNotice(items, notice) {
+  const next = [...(notice.attention ? items : items.filter((item) => item.attention || item.key)), notice];
+  const plain = next.filter((item) => !item.key);
+  if (plain.length > 3) next.splice(next.indexOf(plain[0]), 1);
+  return next;
+}
+
+/** The notices on screen: a plain one wherever the owner is, one told once only while Today is. @param {Notice[]} items @param {boolean} today */
+function shownNotices(items, today) {
+  return items.filter((item) => !item.key || today);
+}
+
 /** Something Lore did or could not do, said where the owner is: in the open thread, or as a notice above the page when the log is hidden, scrolled into view. A newer success replaces an older one; one told once stays until dismissed. @param {string} text @param {boolean} [attention] @param {NoticeAction} [action] The one next step, on the notice. */
 function tell(text, attention = false, action) {
   if (!log.hidden) { say(text, false, attention); return; }
-  if (!attention) drop((item) => !item.attention && !item.key);
-  notices.push({ text, attention, action });
-  const plain = notices.filter((item) => !item.key);
-  if (plain.length > 3) notices.splice(notices.indexOf(plain[0]), 1);
+  notices.splice(0, notices.length, ...withNotice(notices, { text, attention, action }));
   renderNotices();
   status.scrollIntoView({ block: "nearest" });
 }
@@ -5168,7 +5253,7 @@ function drop(which) {
 }
 
 function renderNotices() {
-  const shown = notices.filter((item) => !item.key || onToday());
+  const shown = shownNotices(notices, onToday());
   status.replaceChildren(...shown.map((item) => {
     const box = el("div", item.attention ? "notice attention" : "notice info");
     box.setAttribute("role", item.attention ? "alert" : "status");
@@ -5708,7 +5793,7 @@ function renderRequest(event) {
     });
   } else if (event.type === "memories") {
     const list = el("div", "card pad stack");
-    /** @type {Array<{entry: ProposedMemory, node: HTMLElement, title: HTMLInputElement | HTMLTextAreaElement, content: HTMLInputElement | HTMLTextAreaElement}>} */
+    /** @type {Array<{entry: ProposedMemory, node: HTMLElement, title: HTMLInputElement | HTMLTextAreaElement, content: HTMLInputElement | HTMLTextAreaElement, links: ProposedLink[]}>} */
     let drafts = [];
     const keep = el("button", "btn primary sm");
     keep.type = "submit";
@@ -5719,15 +5804,38 @@ function renderRequest(event) {
       const content = draftField(node, "What to remember", entry.content);
       title.maxLength = 200;
       content.maxLength = 20_000;
+      // CAP-002: the earlier memories it grows out of, each with its reason; the owner strikes any that's wrong.
+      const links = [...(entry.related ?? [])];
+      if (links.length) {
+        const shown = el("div", "memory-links");
+        for (const link of links) {
+          const name = link.title || `Memory ${link.id}`;
+          const line = el("p", "read-line");
+          const strike = button("Remove", "quiet", () => {
+            links.splice(links.indexOf(link), 1);
+            line.remove();
+            if (!links.length) shown.remove();
+          });
+          strike.setAttribute("aria-label", `Remove the link to ${name}`);
+          const said = el("span", "link");
+          said.append(el("span", "", `${name} · ${link.reason}`), strike);
+          line.append(el("span", "read-label", "Grows out of"), said);
+          shown.append(line);
+        }
+        node.append(shown);
+      }
       const meta = el("div", "meta");
       if (entry.project) meta.append(chip(entry.project));
       meta.append(button("Drop", "quiet", () => { drafts = drafts.filter((draft) => draft.node !== node); node.remove(); relabel(); }));
       node.append(meta);
       list.append(node);
-      drafts.push({ entry, node, title, content });
+      drafts.push({ entry, node, title, content, links });
     }
     relabel();
-    const edited = () => drafts.map(({ entry, title, content }) => ({ ...entry, title: title.value.trim(), content: content.value.trim() }));
+    const edited = () => drafts.map(({ entry, title, content, links }) => {
+      const { related: _proposed, ...rest } = entry;
+      return { ...rest, title: title.value.trim(), content: content.value.trim(), ...(links.length ? { related: links } : {}) };
+    });
     current = edited;
     box.append(
       el("p", "q", event.entries.length === 1 ? "Keep this memory?" : "Keep these memories?"),
@@ -5919,7 +6027,8 @@ async function startDeploy(intent = STORE_INTENT) {
 /** What the owner just made, in their terms: what is on sale, for how much, and where the money lands. @param {Snapshot} s */
 function storeOpened(s) {
   const count = s.publications.counts.active;
-  const each = typeof s.pricing.publication_usd === "number" ? ` at ${price(s.pricing.publication_usd)} each` : "";
+  const usd = storePrice(s);
+  const each = usd === null ? "" : ` at ${price(usd)} each`;
   const onSale = `${count === 1 ? "Your approved piece is" : `All ${count} approved pieces are`} on sale${each}.`;
   const payout = s.node.live.payout;
   return payout ? `${onSale} Every payment lands at ${payout.slice(0, 6)}…${payout.slice(-4)}, and nowhere else.` : onSale;
@@ -6248,9 +6357,9 @@ function extrasForm({ extras, piece }) {
 async function previewPage(candidate) {
   const live = snapshot?.node;
   const store = {
-    priceUsd: snapshot?.pricing.publication_usd ?? live?.live.price_usd ?? 0.01,
+    priceUsd: (snapshot ? storePrice(snapshot) : null) ?? 0.01,
     origin: live?.url ?? "https://your-store.yourlore.dev",
-    test: live?.live.network === TEST_NETWORK
+    test: snapshot ? storeStatus(snapshot).test : false
   };
   try {
     await window.lore.preview({ candidate, store });
