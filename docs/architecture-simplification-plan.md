@@ -1,7 +1,9 @@
 # Architecture Simplification Plan (~72% Collapse)
 
 > [!IMPORTANT]
-> Baseline verified directly against `main` (`dd062d1c`): **35,698 lines** of production code + user skills (excluding 32,549 lines of tests and 36,911 lines of docs). This plan reduces the codebase to **~9,850 lines (-72.4%)** without a big-bang rewrite.
+> **Snapshot, not current.** Baseline measured against `main` @ `dd062d1c` (2026-11-06), which is now 75+ commits behind `main`; line counts, file paths and the cut list were **not re-checked** against current `main` (for example, desktop tests and `main.cjs` have since been reorganised). Re-measure before acting on any number below. The audit (`audit-2026-11-30.md`) counts 35,721 production lines and 108 CLI commands for the same commit; the 23-line and 106-vs-108 differences were not reconciled.
+>
+> At that commit: **35,698 lines** of production code + user skills (excluding 32,549 lines of tests and 36,911 lines of docs). This plan reduces the codebase to **~9,850 lines (-72.4%)** without a big-bang rewrite.
 
 ---
 
@@ -119,7 +121,10 @@ flowchart LR
 > **Sequence note:** Do **not** execute all 4 phases before validating market demand. See [fusion-plan.md](./fusion-plan.md) for the **Stage 0 (7–10 day) Hypothesis Test** that ships browser-first bid answering + Taste Oracles + `/mcp` first, then executes Phases 1–4 below once real buyers pay.
 
 1. **Phase 1 — Unify Cloud Backend & Kill GitHub Registry (Weeks 1–2):**
-   - Stand up `lore-platform` with global D1 + `TenantStore` DO (using Wrangler `renamed_classes` migration `HostedStore → TenantStore` so existing `*.yourlore.dev` DO data migrates in place).
+   - Stand up `lore-platform` with global D1 + `TenantStore` DO. **Existing `*.yourlore.dev` store data does not migrate by itself:** `HostedStore` lives in the Worker script `lore-hosted` (`lore/node/wrangler.hosted.jsonc`), and `renamed_classes` only renames a class *within one script*. Pick one of:
+     - **(a) Deploy `lore-platform` as the existing `lore-hosted` script** (rename the script's role, keep its Durable Object namespace) and apply a `renamed_classes` migration `HostedStore → TenantStore` there; or
+     - **(b) Create `lore-platform` as a new script** and use a `transferred_classes` migration (`from: HostedStore`, `from_script: lore-hosted`, `to: TenantStore`) in the new script's config. Cutover order: deploy the new script with the migration and bindings → verify a sample store reads its SQLite data as `TenantStore` → move the `*.yourlore.dev` route and service bindings to `lore-platform` → only then remove the class from `lore-hosted`.
+     - **Before either:** export every store (`lore export`) or snapshot the Durable Object data, and keep the previous script and routes deployable so the cutover can be rolled back. Exact `transferred_classes` semantics should be confirmed against current Cloudflare docs before Phase 1 starts; this plan has not tested them.
    - Fold `yourlore-site` + `feedback-relay` `/events` into `lore-platform`; migrate `BidBook` DO → D1 `bids`/`bid_answers`; seed D1 `marketplace_listings` and archive the GitHub Action.
    - Add `POST /accounts/rebind` on `lore-checkout` so existing Stripe Connect `acct_*` metadata rebinds from `*.workers.dev` → `https://yourlore.dev/s/<store_id>`.
    - *Exit criteria:* 5 → 3 Workers; new sellers go live with zero Cloudflare account.
