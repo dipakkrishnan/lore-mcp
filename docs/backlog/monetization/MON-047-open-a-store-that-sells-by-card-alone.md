@@ -10,7 +10,7 @@ blockers: []
 dependencies: []
 github_issue: null
 created: 2026-10-19
-updated: 2026-11-12
+updated: 2026-11-15
 ---
 
 ## Problem
@@ -45,3 +45,14 @@ Before it can be ready: A person runs the live card-only open and a test
 purchase, or that criterion moves to a launch-validation item; then close.
 Prioritization flag (not acted on): done except the live criterion (#506,
 #510).
+
+**Close-out (2026-11-13):** Stays in-review. The four code criteria hold:
+PRs #506 and #510 are merged, and the Worker's `sellByCardOnly`
+(`lore/node/src/index.ts`) serves a store with no wallet. `tests/test_deploy.py`
+pins the deploy with no `--wallet` and the plain refusal when there is neither
+a wallet nor card payments. What remains is only the live criterion: a new
+owner with their own Stripe and Cloudflare opens a card-only store, and a card
+purchase on a piece page pays their Stripe account. Nothing to build. It could
+move to a launch-validation item if one is filed (see MON-044's close-out).
+
+**Launch validation (2026-11-15):** The live check in criterion 5 (the live card-only store and a real card purchase) is gathered in XC-135, one item for the launch checks only a person or live money can run. Once that move is accepted, strike it here naming XC-135 and close this item as code-complete. Status not changed in this pass.
