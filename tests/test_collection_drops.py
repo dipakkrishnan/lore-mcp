@@ -11,6 +11,7 @@ from __future__ import annotations
 import io
 import os
 import subprocess
+from collections.abc import Iterator
 from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -316,3 +317,90 @@ class CollectionDropTest(LoreTestCase):
                 self.drop_files(collection.id, path)
         self.assertIn("couldn't read broken.rtf", str(refused.exception))
         self.assertEqual(self.pieces(collection.id), [])
+
+    # -- .rtfd documents (MON-049) ----------------------------------------
+
+    def rtfd(self, folder: Path, name: str = "Letter.rtfd") -> Path:
+        """A TextEdit document with an image: a folder macOS shows as one file."""
+        bundle = folder / name
+        bundle.mkdir(parents=True)
+        (bundle / "TXT.rtf").write_text("{\\rtf1 Hello from rtfd}", encoding="utf-8")
+        (bundle / "inner.md").write_text("bundle internals", encoding="utf-8")
+        (bundle / "image.png").write_bytes(b"\x89PNG")
+        return bundle
+
+    def test_a_dropped_rtfd_document_is_one_piece_named_after_it(self) -> None:
+        converted = subprocess.CompletedProcess([], 0, stdout="Hello from rtfd")
+        for name, title in (("Letter.rtfd", "Letter"), ("Shout.RTFD", "Shout")):
+            with self.subTest(name=name):
+                bundle = self.rtfd(self.drops, name)
+                collection = self.collections.new(title)
+                with patch.object(
+                    collection_module.subprocess, "run", return_value=converted
+                ) as run:
+                    added = self.drop_files(collection.id, bundle)
+                run.assert_called_once()
+                self.assertEqual(
+                    run.call_args.args[0],
+                    ["textutil", "-convert", "txt", "-stdout", str(bundle.resolve())],
+                )
+                self.assertTrue(run.call_args.args[0][-1].endswith(name))
+                self.assertEqual([a["title"] for a in added], [title])
+                self.assertEqual(
+                    self.pieces(collection.id), [(title, "Hello from rtfd")]
+                )
+
+    def test_an_rtfd_in_a_dropped_folder_is_one_piece_and_not_walked(self) -> None:
+        folder = self.drops / "notes"
+        bundle = self.rtfd(folder / "letters")
+        (folder / "plan.md").write_text("the plan", encoding="utf-8")
+        converted = subprocess.CompletedProcess([], 0, stdout="Hello from rtfd")
+        collection = self.collections.new("Notes")
+        walked: list[str] = []
+        real_walk = os.walk
+
+        def walk(top: Path) -> Iterator[tuple[str, list[str], list[str]]]:
+            for entry in real_walk(top):
+                walked.append(entry[0])
+                yield entry
+
+        with (
+            patch.object(collection_module.os, "walk", walk),
+            patch.object(
+                collection_module.subprocess, "run", return_value=converted
+            ) as run,
+        ):
+            added = self.drop_files(collection.id, folder)
+
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0][-1], str(bundle.resolve()))
+        self.assertEqual([a["title"] for a in added], ["Letter", "plan"])
+        self.assertNotIn("TXT", [a["title"] for a in added])
+        self.assertNotIn(str(bundle), walked)
+        self.assertEqual(
+            self.pieces(collection.id),
+            [("Letter", "Hello from rtfd"), ("plan", "the plan")],
+        )
+
+    def test_a_hidden_rtfd_or_one_under_a_dot_folder_is_skipped(self) -> None:
+        folder = self.drops / "notes"
+        self.rtfd(folder, ".Draft.rtfd")
+        self.rtfd(folder / ".archive")
+        (folder / "plan.md").write_text("the plan", encoding="utf-8")
+        collection = self.collections.new("Notes")
+        with patch.object(collection_module.subprocess, "run") as run:
+            added = self.drop_files(collection.id, folder)
+        run.assert_not_called()
+        self.assertEqual([a["title"] for a in added], ["plan"])
+
+    def test_a_flat_rtfd_file_is_converted_like_any_document(self) -> None:
+        path = self.drops / "Flat.rtfd"
+        path.write_bytes(b"rtfd")
+        converted = subprocess.CompletedProcess([], 0, stdout="Flat text")
+        collection = self.collections.new("Flat")
+        with patch.object(
+            collection_module.subprocess, "run", return_value=converted
+        ) as run:
+            added = self.drop_files(collection.id, path)
+        self.assertEqual(run.call_args.args[0][-1], str(path.resolve()))
+        self.assertEqual([a["title"] for a in added], ["Flat"])

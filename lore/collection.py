@@ -8,6 +8,7 @@ every change that reaches buyers pushes the store.
 from __future__ import annotations
 
 import contextlib
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -128,23 +129,40 @@ class Collections:
     def _files(paths: list[str]) -> list[Path]:
         found: list[Path] = []
         for path in map(Path, paths):
-            if path.is_dir():
-                found += sorted(
-                    child
-                    for child in path.rglob("*")
-                    if child.is_file()
-                    and child.suffix.lower() in TEXT | CONVERTIBLE
-                    # Only what sits below the drop: the owner picked the folder itself.
-                    and not any(
-                        part.startswith(".") for part in child.relative_to(path).parts
-                    )
-                )
+            if _bundle(path):
+                found.append(path)
+            elif path.is_dir():
+                found += sorted(Collections._walk(path))
             elif path.is_file():
                 found.append(path)
             else:
                 raise ValueError(f"{path.name} isn't there anymore")
         if len(found) > MAX_FILES:
             raise ValueError(f"that's over {MAX_FILES} files; drop fewer at a time")
+        return found
+
+    @staticmethod
+    def _walk(folder: Path) -> list[Path]:
+        """The readable files below a dropped folder. Hidden entries below it are
+        skipped (the owner picked the folder itself, not what it hides), and an
+        `.rtfd` document is one file: Lore never walks into the bundle (MON-049)."""
+        found: list[Path] = []
+        for root, dirs, files in os.walk(folder):
+            here = Path(root)
+            dirs[:] = [name for name in dirs if not name.startswith(".")]
+            found += [
+                here / name
+                for name in dirs
+                if _bundle(here / name) and not (here / name).is_symlink()
+            ]
+            dirs[:] = [name for name in dirs if not _bundle(here / name)]
+            found += [
+                here / name
+                for name in files
+                if not name.startswith(".")
+                and Path(name).suffix.lower() in TEXT | CONVERTIBLE
+                and (here / name).is_file()
+            ]
         return found
 
     @staticmethod
@@ -178,6 +196,11 @@ class Collections:
             raise ValueError(
                 f"Lore can't read {path.name} yet; paste its text instead"
             ) from None
+
+
+def _bundle(path: Path) -> bool:
+    """A macOS `.rtfd` document: a folder that is one document (MON-049)."""
+    return path.suffix.lower() == ".rtfd" and path.is_dir()
 
 
 def _first_line(content: str) -> str:
