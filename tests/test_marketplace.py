@@ -4,6 +4,7 @@ file. No test makes a real network call or runs wrangler."""
 
 from __future__ import annotations
 
+import http.client
 import json
 import subprocess
 import sys
@@ -87,7 +88,9 @@ class MarketplaceTest(LoreTestCase):
         self.assertEqual(
             market.status(), marketplace.Listing(state="pending", action="delist")
         )
-        self.assertEqual(market.delist(), marketplace.Listing(state="none"))
+        self.assertEqual(
+            market.delist(), marketplace.Listing(state="pending", action="delist")
+        )
 
     def test_status_reads_the_file_and_the_switch(self) -> None:
         market = self.market()
@@ -183,16 +186,93 @@ class MarketplaceTest(LoreTestCase):
         self.assertEqual(self.pushed_name(), "")
 
     def test_delisting_switches_the_store_off(self) -> None:
+        # XC-075: the entry stays in the file until the next daily refresh, so
+        # the answer is "leaving", not "not listed".
         self.on_file(True)
         self.market().list("Ada")
         listing = self.market().delist()
         self.assertEqual(self.pushed_name(), "")
-        self.assertEqual(listing, marketplace.Listing(state="none"))
+        self.assertEqual(listing, marketplace.Listing(state="pending", action="delist"))
+
+    def test_listing_a_store_already_on_the_list_says_listed(self) -> None:
+        # XC-075: Stay listed, or List right after Delist, sends no request link.
+        self.on_file(True)
+        market = self.market()
+        self.assertEqual(market.delist().action, "delist")
+        self.assertEqual(market.list("Ada"), marketplace.Listing(state="listed"))
+        self.assertEqual(self.pushed_name(), "Ada")
+        self.assertEqual(self.push.call_count, 2)
+
+    def test_off_the_list_list_and_delist_answer_as_before(self) -> None:
+        market = self.market()
+        listing = market.list("Ada")
+        self.assertEqual((listing.state, listing.action), ("pending", "list"))
+        self.assertEqual(listing.url, market.request_url())
+        self.assertEqual(market.delist(), marketplace.Listing(state="none"))
 
     def test_a_switch_that_landed_does_not_need_the_public_list(self) -> None:
+        # XC-075: the push is not rolled back when the file cannot be read, so
+        # the answer falls back to what the switch alone says.
+        unreadable: list[object] = ["not json", *WRONG_SHAPES]
         self.file.unlink()
         listing = self.market().list("Ada")
         self.assertEqual(listing.url, self.market().request_url())
+        self.assertEqual(self.market().delist(), marketplace.Listing(state="none"))
+        for body in unreadable:
+            with self.subTest(body=body):
+                text = body if isinstance(body, str) else json.dumps(body)
+                self.file.write_text(text)
+                listing = self.market().list("Ada")
+                self.assertEqual(listing.url, self.market().request_url())
+                self.assertEqual(self.pushed_name(), "Ada")
+                self.assertEqual(
+                    self.market().delist(), marketplace.Listing(state="none")
+                )
+                self.assertEqual(self.pushed_name(), "")
+
+    def test_a_read_that_breaks_off_after_the_switch_still_answers(self) -> None:
+        # Not every failed read is an OSError (an HTTP body cut short is an
+        # http.client.HTTPException); the switch landed either way.
+        with patch.object(
+            marketplace.Marketplace,
+            "_on_file",
+            side_effect=http.client.IncompleteRead(b""),
+        ):
+            listing = self.market().list("Ada")
+            self.assertEqual(listing.url, self.market().request_url())
+            self.assertEqual(self.market().delist(), marketplace.Listing(state="none"))
+
+    def run_cli(self, *argv: str) -> tuple[int, str]:
+        worker = self.store
+        worker.mkdir(parents=True, exist_ok=True)
+        (worker / "wrangler.jsonc").write_text("{}")
+        out = StringIO()
+        with (
+            patch.object(cli, "_owner_action"),
+            patch.object(cli, "push_job"),
+            patch("sys.stdout", out),
+        ):
+            code = cli.main(["marketplace", *argv])
+        return code, out.getvalue()
+
+    def test_the_commands_print_what_the_public_list_says(self) -> None:
+        self.on_file(True)
+        code, out = self.run_cli("list", "--name", "Ada")
+        self.assertEqual(code, 0)
+        self.assertIn("Listed on the marketplace.", out)
+        self.assertNotIn("issues/new", out)
+        code, out = self.run_cli("delist")
+        self.assertEqual(code, 0)
+        self.assertIn("Leaving the marketplace at the next daily refresh.", out)
+
+    def test_the_commands_exit_cleanly_when_the_list_cannot_be_read(self) -> None:
+        self.file.unlink()
+        code, out = self.run_cli("list", "--name", "Ada", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["url"], self.market().request_url())
+        code, out = self.run_cli("delist")
+        self.assertEqual(code, 0)
+        self.assertIn("Not listed.", out)
 
     def test_the_push_carries_the_listed_name(self) -> None:
         with Store() as store:

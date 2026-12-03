@@ -4,8 +4,9 @@ The marketplace is `marketplace.json` in dipakkrishnan/lore-marketplace. A
 workflow there rewrites every entry daily from each node's own `discover`, and
 keeps only nodes whose `discover` says `"listed": true`. So the node is the
 proof of ownership: listing switches this store on (a push that sets its
-listed name) and hands back the prefilled request form; delisting switches it
-off, and the next daily refresh drops the entry. Nothing here holds a
+listed name) and hands back the prefilled request form, unless the store is
+already in the file; delisting switches it off, and the next daily refresh
+drops the entry. Both answer what `status` says once the switch lands. Nothing here holds a
 credential.
 """
 
@@ -92,11 +93,27 @@ class Marketplace:
         if len(chosen) > MAX_NAME:
             raise ValueError(f"the display name is over {MAX_NAME} characters")
         self._switch(chosen)
-        return Listing(state="pending", action="list", url=self.request_url())
+        return self._after_switch(
+            Listing(state="pending", action="list", url=self.request_url())
+        )
 
     def delist(self) -> Listing:
         self._switch("")
-        return Listing(state="none")
+        return self._after_switch(Listing(state="none"))
+
+    def _after_switch(self, fallback: Listing) -> Listing:
+        """What `status` says now that the switch landed (XC-075).
+
+        A store still in the public file is "listed" after list (no request to
+        send) and "leaving" after delist. When the file cannot be read, answer
+        from the switch alone: the push is not rolled back, so failing here
+        would report a failure for a switch that already landed. Any error
+        counts, since some broken reads (a body cut short) are not OSErrors.
+        """
+        try:
+            return self.status()
+        except Exception:
+            return fallback
 
     def _switch(self, name: str) -> None:
         """Save the listed name and push it, so the node's discover says it."""

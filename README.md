@@ -205,7 +205,8 @@ lore marketplace list --name "Your Name"   # defaults to your blueprint name
 Either one pushes the name to your node, so its `discover` says
 `"listed": true` and its store and piece pages carry a "Listed on Lore
 marketplace" link, then opens (or prints) the registry's **List my store**
-form with your address filled in. Submitting it is the one step left: the
+form with your address filled in, unless your store is already on the public
+list, in which case it just says so. Submitting it is the one step left: the
 request starts the registry's refresh, which reads your node, adds it, and
 replies on the request within a few minutes. `lore marketplace status` says
 whether you are listed or pending. `lore marketplace delist` takes the name

@@ -96,7 +96,8 @@ test("connecting an app validates before any CLI call, then round-trips through 
 });
 
 // APP-272: the one real round trip for `lore marketplace` and the push it makes, against a stub wrangler.
-test("listing switches the store on through the CLI and hands back the request form", async () => {
+// XC-075: once the store is in the public file, list and delist answer what the file says.
+test("listing switches the store on through the CLI and hands back the request form only when it is needed", async () => {
   const { listStore, listingStatus } = require("../../src/state.cjs");
   await assert.rejects(listStore("/nonexistent", "publish"), { message: /Invalid listing action/ });
 
@@ -129,8 +130,14 @@ blueprint.blueprint_path().write_text(json.dumps({"name": "Ada"}))
     });
     await writeFile(file, JSON.stringify({ sellers: [{ node: "https://lore.example.workers.dev/mcp" }] }));
     assert.deepEqual(await listingStatus(directory), { state: "listed" });
-    assert.deepEqual(await listStore(directory, "delist"), { state: "none" });
+    // Delist on a listed store: it leaves at the next refresh, so the row says Pending, not "Not listed".
+    assert.deepEqual(await listStore(directory, "delist"), { state: "pending", action: "delist" });
     assert.deepEqual(await listingStatus(directory), { state: "pending", action: "delist" });
+    // Stay listed (or List right after Delist): no url, so changeListing opens no browser window.
+    const stay = await listStore(directory, "list");
+    assert.deepEqual(stay, { state: "listed" });
+    assert.equal(stay.url, undefined);
+    assert.deepEqual(await listingStatus(directory), { state: "listed" });
   } finally {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key];
