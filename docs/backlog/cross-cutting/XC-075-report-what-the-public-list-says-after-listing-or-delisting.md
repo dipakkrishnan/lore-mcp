@@ -4,13 +4,13 @@ title: Report what the public list says after listing or delisting
 priority: P3
 effort: S
 component: cross-cutting
-status: ready
+status: completed
 related: [XC-036, APP-119, MON-036]
 blockers: []
 dependencies: []
 github_issue: null
 created: 2026-10-26
-updated: 2026-11-12
+updated: 2026-12-03
 ---
 
 ## Problem
@@ -56,21 +56,21 @@ fallback.
 
 ## Acceptance criteria
 
-- [ ] `list` on a store whose node is already in the public file returns
+- [x] `list` on a store whose node is already in the public file returns
       `{state: listed}` with no `url`, and `lore marketplace list` prints
       "Listed on the marketplace."
-- [ ] `delist` on a store whose node is in the public file returns
+- [x] `delist` on a store whose node is in the public file returns
       `{state: pending, action: delist}`, and `lore marketplace delist`
       prints "Leaving the marketplace at the next daily refresh."
-- [ ] `list` and `delist` on a store that is not in the file return what they
+- [x] `list` and `delist` on a store that is not in the file return what they
       return today (`pending`/`list` with the request link, and `none`).
-- [ ] If the push works but the file cannot be read, `list` still returns the
+- [x] If the push works but the file cannot be read, `list` still returns the
       request link and exits 0. `delist` still returns `none`.
-- [ ] Stay listed, or List right after Delist, hands the renderer no `url`, so
+- [x] Stay listed, or List right after Delist, hands the renderer no `url`, so
       `changeListing` opens no browser window. This is checked unattended in
       `app/desktop/test/app.test.cjs` on the `listStore(directory, "list")`
       return value for a store that is in the file, not in an edge scenario.
-- [ ] `tests/test_marketplace.py` covers the Python lines above, and the
+- [x] `tests/test_marketplace.py` covers the Python lines above, and the
       `app.test.cjs` listing test covers the desktop line. That includes
       updating the two tests that pin today's answer for a store in the file:
       `test_delisting_switches_the_store_off` (`delist() == none`) and the
@@ -110,3 +110,23 @@ unblocked, criteria checkable, and the premise checked against the code.
 Implementer note: The test path moved: use
 app/desktop/test/component/app.test.cjs. It may churn if XC-071 replaces the
 GitHub registry.
+
+**Implementation (2026-12-03):** `list` and `delist` now return
+`Marketplace._after_switch(fallback)`: what `status()` says once the switch
+has landed, combining the public file with the new switch. If the file cannot
+be read, they return today's answer (the request link, or `none`). The
+fallback catches any `Exception`, not just `OSError`, because `_on_file` only
+converts `OSError`/`ValueError`/`KeyError`. An `http.client.IncompleteRead`
+or a `RecursionError` from deeply nested JSON would otherwise escape it.
+`cli.main` would then print a traceback for a switch that already landed.
+`cli.py`, `renderer.js` and `state.cjs` needed no change, because they
+already handle the `listed` and `pending`/`delist` answers.
+
+Tradeoff: every `list`/`delist` now makes one read of the public list after
+the push. `urlopen` times out after 20s per socket operation, and that limit
+does not cover DNS. While offline, the desktop's working state can last that
+long before the fallback answer arrives.
+
+The two follow-ups listed above are still open and left to prioritization:
+keeping the last listed name through a delist, and the `store.listed` usage
+overcount in `lore/cli.py`.
