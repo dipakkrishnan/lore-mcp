@@ -29,6 +29,7 @@ from fixtures.cloudflare import ADA, LAB, FakeCloudflare
 from helpers import LoreTestCase, captured
 
 from lore import deploy as deploy_module
+from lore import usage
 from lore.snapshot import Manifest, ManifestEntry
 from lore.store import Store
 
@@ -427,12 +428,28 @@ class RealMoneyTest(_NodeCase):
 
     def test_an_unreadable_secret_listing_is_an_error_not_an_empty_vault(self) -> None:
         self._staged()
-        for output in ("not json", '{"name": "LORE_WALLET"}', '[{"type": "x"}]'):
+        outputs = (
+            "not json",
+            "",
+            "null",
+            '{"name": "LORE_WALLET"}',
+            '[{"type": "x"}]',
+            '["LORE_WALLET"]',
+            "[null]",
+            # A name that is not text, alone or beside a good one: one bad row
+            # makes the whole listing unreadable, never a shorter vault.
+            '[{"name": 7}]',
+            '[{"name": null}]',
+            '[{"name": "LORE_WALLET"}, {"name": 7}]',
+        )
+        for output in outputs:
             wrangler = _Wrangler(secret_list_output=output)
             with (
                 self.subTest(output=output),
                 patch("lore.deploy.subprocess.run", side_effect=wrangler),
-                self.assertRaisesRegex(OSError, "could not read"),
+                self.assertRaisesRegex(
+                    OSError, "could not read the secret list Cloudflare returned"
+                ),
             ):
                 deploy_module.secret_names()
         wrangler = _Wrangler(secret_list_fails=True)
@@ -441,6 +458,40 @@ class RealMoneyTest(_NodeCase):
             self.assertRaisesRegex(OSError, "reading your store's secrets"),
         ):
             deploy_module.secret_names()
+
+    def test_an_empty_vault_lists_no_names(self) -> None:
+        """Empty is an answer only when Cloudflare's own listing says so."""
+        self._staged()
+        wrangler = _Wrangler(secret_list_output="[]")
+        with patch("lore.deploy.subprocess.run", side_effect=wrangler):
+            self.assertEqual(deploy_module.secret_names(), [])
+
+    def test_node_secrets_never_reads_a_misshapen_list_as_an_empty_vault(
+        self,
+    ) -> None:
+        """`lore node secrets` fails out loud; "no secrets" would send the
+        owner to re-enter keys that are already vaulted."""
+        from lore import cli
+
+        self._staged()
+        for argv in (["node", "secrets"], ["node", "secrets", "--json"]):
+            err = StringIO()
+            wrangler = _Wrangler(secret_list_output='[{"name": 7}]')
+            with (
+                self.subTest(argv=argv),
+                patch("lore.deploy.subprocess.run", side_effect=wrangler),
+                patch.object(usage, "record") as record,
+                captured() as out,
+                redirect_stderr(err),
+            ):
+                self.assertEqual(cli.main(argv), 1)
+                said = err.getvalue()
+                self.assertEqual(len(said.splitlines()), 1, said)
+                self.assertTrue(
+                    said.startswith("lore: could not read the secret list"), said
+                )
+                self.assertEqual(out.getvalue(), "")
+                record.assert_any_call("cli.failed", "node")
 
     def test_the_network_is_set_after_the_deploy_in_plain_words(self) -> None:
         with Store() as store:
