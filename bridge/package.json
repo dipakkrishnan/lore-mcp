@@ -12,12 +12,12 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
-    "@x402/evm": "2.29.0",
-    "agents": "0.32.0",
-    "viem": "2.57.14"
+    "@x402/evm": "2.32.0",
+    "agents": "0.34.1",
+    "viem": "2.58.8"
   },
   "devDependencies": {
-    "@types/node": "26.6.6",
+    "@types/node": "26.6.11",
     "tsx": "4.23.15",
     "typescript": "7.0.2"
   }
