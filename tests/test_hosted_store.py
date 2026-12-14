@@ -4,6 +4,8 @@ its agents' saves reach it with no Cloudflare account."""
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import urllib.error
 from pathlib import Path
@@ -13,6 +15,7 @@ import httpx2
 from fixtures.hosted import Hosted as StandIn
 from fixtures.inbox import Endpoint, Node
 from helpers import LoreTestCase, captured
+from keyring.errors import KeyringError
 
 from lore import hosted
 from lore.agents import Agents
@@ -123,6 +126,21 @@ class ClaimTest(HostedCase):
         with Store() as store:
             self.assertIsNone(Hosted.of(store))
 
+    def test_a_keychain_lore_cant_use_says_so_and_claims_nothing(self) -> None:
+        # Reading the key, or keeping a new one: either failing stops before any claim.
+        for leg in ("keyring.get_password", "keyring.set_password"):
+            with self.subTest(leg=leg):
+                with patch(leg, side_effect=KeyringError("locked")):
+                    with self.assertRaises(HostedError) as said:
+                        self.claim()
+                self.assertEqual(
+                    str(said.exception), "Lore couldn't use the Keychain: locked"
+                )
+                self.assertEqual(self.stand_in.owners, {})
+                self.assertEqual(self.keyring.saved, {})
+                with Store() as store:
+                    self.assertIsNone(store.setting(hosted.SETTING, None))
+
     def test_a_store_lore_cant_reach_says_so(self) -> None:
         refused = urllib.error.URLError("nodename nor servname provided")
         with patch("lore.hosted.urllib.request.urlopen", side_effect=refused):
@@ -198,3 +216,70 @@ class InboxTest(HostedCase):
         with Store() as store:
             removed = Agents(store).revoke(source, delete=False)
         self.assertTrue(removed["removed"])
+
+
+class BrokenAnswerTest(HostedCase):
+    """XC-112: whatever breaks between the store and the Mac reads as Lore's servers
+    not answering, never as a Python error."""
+
+    MODES = (
+        "closed",
+        "reset",
+        "truncated",
+        "status",
+        "nonjson",
+        "nonobject",
+        "noresults",
+        "badresults",
+        "errorbody",
+    )
+    FAIL = "reading your agents failed"
+
+    def broken(self, mode: str) -> None:
+        self.stand_in.broken = mode
+        self.addCleanup(setattr, self.stand_in, "broken", None)
+
+    def test_each_broken_answer_is_said_as_busy(self) -> None:
+        claimed = self.claim()
+        for mode in self.MODES:
+            with self.subTest(mode=mode):
+                self.broken(mode)
+                with self.assertRaises(HostedError) as said:
+                    claimed.sql("SELECT 1", self.FAIL)
+                self.assertEqual(str(said.exception), f"{self.FAIL}. {hosted.BUSY}")
+
+    def test_an_unreadable_error_body_keeps_its_status(self) -> None:
+        claimed = self.claim()
+        self.broken("errorbody")
+        with self.assertRaises(HostedError) as said:
+            claimed.sql("SELECT 1", self.FAIL)
+        self.assertEqual(said.exception.status, 503)
+
+    def test_agents_list_says_a_broken_answer_plainly(self) -> None:
+        self.online()
+        with Store() as store:
+            Agents(store).connect("Grok", "grok")
+        with captured() as out:
+            self.assertEqual(main(["agents", "list"]), 0)
+        self.assertNotIn("No personal agents connected.", out.getvalue())
+        escaped = (
+            "KeyError",
+            "IncompleteRead",
+            "RemoteDisconnected",
+            "JSONDecodeError",
+            "BadStatusLine",
+            "ConnectionResetError",
+            "HTTPError",
+        )
+        for mode in self.MODES:
+            with self.subTest(mode=mode):
+                self.broken(mode)
+                err, out = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+                    code = main(["agents", "list"])
+                self.assertEqual(code, 2)
+                said = err.getvalue()
+                self.assertNotIn("Traceback", said)
+                for name in escaped:
+                    self.assertNotIn(name, said)
+                self.assertIn(hosted.BUSY, said)

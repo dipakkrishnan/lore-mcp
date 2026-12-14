@@ -20,7 +20,16 @@ from helpers import LoreTestCase
 from lore import capture as capture_module
 from lore import sources as sources_module
 from lore.snapshot import build
-from lore.sources import Connector, Obsidian, Registry, Source, State, available_sources
+from lore.sources import (
+    Connector,
+    FeedReader,
+    Obsidian,
+    Registry,
+    Source,
+    SourceError,
+    State,
+    available_sources,
+)
 from lore.store import Status, Store
 
 
@@ -248,6 +257,27 @@ class OwnerFolderTest(LoreTestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
         return root
+
+    def test_sec_a_folder_note_with_a_fake_key_is_imported_verbatim(self) -> None:
+        """XC-052: Lore has no secret detector. A note holding a key or a phone number
+        is kept as written, private like every import, and found by it. This pins the
+        absence of a filter, so adding one changes this test on purpose; what Lore keeps
+        or drops belongs to the retention decisions of STO-002."""
+        key = "tw_live_sk_4f3c9a1e7b2d4e5f6a7b8c9d0e1f2a3b"
+        phone = "+1 (555) 013-4477"
+        root = self.vault(
+            keys_md=f"# Twilio\n\nThe test account uses TWILIO_KEY={key} for now.",
+            phone_md=f"# Priya\n\nCall Priya on {phone} about the vendor renewal.",
+        )
+        with Store() as store:
+            entry = sources_module.Registry(store).add(str(root))
+            self.assertEqual(entry["imported"], 2)
+            (found,) = store.search(key)
+            self.assertIn(f"TWILIO_KEY={key}", found.content)
+            self.assertIs(found.status, Status.PRIVATE)
+            (called,) = store.search("vendor renewal")
+            self.assertIn(phone, called.content)
+            self.assertIs(called.status, Status.PRIVATE)
 
     def test_a_folder_is_read_as_private_memories_the_moment_it_is_added(self) -> None:
         root = self.vault(
@@ -852,6 +882,233 @@ class ProvenanceLimitsTest(ProvenanceTest):
         self.assertTrue({"obsidian", "grok", "other", "claude", "codex"} <= known)
         self.assertTrue({"clock", "pen", "file", "lore", ""} <= known)
         self.assertNotIn("../../elsewhere", known)
+
+
+VAULT = (
+    Path(__file__).resolve().parents[1] / "support/seed/corpus/obsidian-vault/Tidewell"
+)
+
+
+class FolderGapsTest(LoreTestCase):
+    """CAP-022: what connecting the seed vault showed, pinned as tests."""
+
+    def note(self, name: str, text: str) -> Path:
+        path = Path(self.tmp.name) / "vault" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def items(self) -> dict[str, sources_module.Item]:
+        reader = Source.owner(str(Path(self.tmp.name) / "vault")).reader()
+        return {Path(item.source_path).name: item for item in reader.items()}
+
+    def test_a_quoted_front_matter_date_parses(self) -> None:
+        """obs-08: a quoted date, either quote, a `created` field, or none readable."""
+        unreadable = self.note(
+            "unreadable.md", "---\ndate: 14 Sep 2026\n---\n# U\n\nbody"
+        )
+        self.note("single.md", "---\ndate: '2026-09-14'\n---\n# S\n\nbody")
+        self.note("double.md", '---\ndate: "2026-09-14"\n---\n# D\n\nbody')
+        self.note("created.md", "---\ncreated: 2026-06-11\n---\n# C\n\nbody")
+        os.utime(unreadable, (0, datetime(2025, 5, 4, 12).timestamp()))
+        dated = {name: item.dated for name, item in self.items().items()}
+        self.assertEqual(
+            dated,
+            {
+                "single.md": "2026-09-14",
+                "double.md": "2026-09-14",
+                "created.md": "2026-06-11",
+                "unreadable.md": "2025-05-04",
+            },
+        )
+
+    def test_a_heading_with_brackets_emoji_and_quotes_is_the_title(self) -> None:
+        """obs-05, and obs-04 for a note with no heading."""
+        self.note("check.md", '# <Onboarding> 🐕 checklist & "quotes"\n\nSteps.')
+        self.note("suds-and-buds.md", "A customer note with no heading at all.")
+        titles = {name: item.title for name, item in self.items().items()}
+        self.assertEqual(titles["check.md"], '<Onboarding> 🐕 checklist & "quotes"')
+        self.assertEqual(titles["suds-and-buds.md"], "Suds And Buds")
+
+    def test_a_long_heading_alone_passes_the_floor(self) -> None:
+        """obs-09: a documented quirk. A note that is only a heading over the sentence
+        floor is kept on length alone; its content is the heading line."""
+        heading = "# " + "A heading-only note kept on length alone, sixty chars"
+        self.note("heading-only.md", heading)
+        reader = Source.owner(str(Path(self.tmp.name) / "vault")).reader()
+        (item,) = list(reader.items())
+        self.assertEqual(item.content, heading)
+        self.assertTrue(reader.keeps(item))
+
+    def test_a_symlinked_note_and_a_symlinked_folder_are_never_read(self) -> None:
+        """obs-16."""
+        root = Path(self.tmp.name)
+        self.note("a.md", "# A\n\nThe one real note in the vault.")
+        (root / "elsewhere").mkdir()
+        (root / "elsewhere" / "b.md").write_text(
+            "# B\n\nOutside the vault.", encoding="utf-8"
+        )
+        try:
+            (root / "vault" / "alias.md").symlink_to(root / "vault" / "a.md")
+            (root / "vault" / "linked").symlink_to(
+                root / "elsewhere", target_is_directory=True
+            )
+        except (OSError, NotImplementedError):
+            self.skipTest("this platform can't make symlinks")
+        reader = Source.owner(str(root / "vault")).reader()
+        self.assertEqual([path.name for path in reader.files], ["a.md"])
+
+    def test_every_spelling_of_a_folder_is_one_source(self) -> None:
+        """F-obs-03: a folder's name digests its resolved path, so `~`, a trailing `/`
+        and `..` spell one source."""
+        home = Path(self.tmp.name)
+        (home / "x").mkdir()
+        with patch.dict(os.environ, {"HOME": str(home)}):
+            sources = [
+                Source.owner(typed)
+                for typed in ("~/x", "~/x/", "~/x/../x", str(home / "x"))
+            ]
+        self.assertEqual(len({source.reader().name() for source in sources}), 1)
+        self.assertEqual({source.label for source in sources}, {"x"})
+
+    def test_the_corpus_vault_reads_nine_and_excludes_the_four_rule_cases(self) -> None:
+        """obs-01 to obs-16: 12 found, 9 kept, 3 dropped; obs-13 to obs-16 never read."""
+        reader = Source.owner(str(VAULT)).reader()
+        found = [str(path) for path in reader.files]
+        self.assertEqual(len(found), 12)
+        for excluded in (
+            "templates/daily.md",
+            ".trash/old-pricing.md",
+            ".obsidian/plugin-notes.md",
+            "lessons/alias-sms-timing.md",
+        ):
+            with self.subTest(excluded=excluded):
+                self.assertFalse([path for path in found if path.endswith(excluded)])
+        items = list(reader.items())
+        kept = [item for item in items if reader.keeps(item)]
+        self.assertEqual(len(kept), 9)
+        dropped = {
+            Path(item.source_path).name for item in items if not reader.keeps(item)
+        }
+        self.assertEqual(dropped, {"00-index.md", "stub-todo.md", "empty.md"})
+
+
+def rss(*guids: str) -> bytes:
+    """An RSS feed with one post per guid, each long enough to be kept."""
+    items = "".join(
+        f"<item><guid>{guid}</guid><title>{guid}</title><description>"
+        f"The {guid} lesson, written out at more than enough length to keep."
+        "</description></item>"
+        for guid in guids
+    )
+    return f"<rss><channel><title>Notes</title>{items}</channel></rss>".encode()
+
+
+class RegistryLifecycleTest(LoreTestCase):
+    """CAP-026: what the registry promises across a source's life, after the add."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        # What each feed URL answers; a URL with no body is not there.
+        self.feeds: dict[str, bytes] = {}
+
+        def fetch(reader: FeedReader, url: str) -> bytes:
+            for prefix, body in self.feeds.items():
+                if url.startswith(prefix):
+                    return body
+            raise OSError(f"nothing at {url}")
+
+        fetching = patch.object(FeedReader, "fetch", fetch)
+        fetching.start()
+        self.addCleanup(fetching.stop)
+
+    def folder(self) -> Path:
+        root = Path(self.tmp.name) / "notes"
+        root.mkdir()
+        (root / "note.md").write_text(
+            "# Note\n\nA note long enough to be kept as a memory here."
+        )
+        return root
+
+    def entry(self, store: Store, name: str) -> dict[str, object]:
+        return next(e for e in Registry(store).entries() if e["name"] == name)
+
+    def test_entries_report_the_last_read_not_a_fresh_probe(self) -> None:
+        geteuid = getattr(os, "geteuid", None)
+        if geteuid is None or geteuid() == 0:
+            self.skipTest("needs a process that a chmod 000 folder keeps out")
+        root = self.folder()
+        with Store() as store:
+            name = str(Registry(store).add(str(root))["name"])
+            self.addCleanup(os.chmod, root, 0o700)
+            os.chmod(root, 0o000)
+            try:
+                list(root.iterdir())
+            except PermissionError:
+                pass
+            else:
+                self.skipTest("this process can read a chmod 000 folder")
+            (failed,) = Registry(store).read([name])
+            self.assertEqual(failed["state"], "needs_permission")
+            at = self.entry(store, name)["last_read_at"]
+            os.chmod(root, 0o700)
+            # Readable again, but nothing has read it: the entry is the last read's.
+            stale = self.entry(store, name)
+            self.assertEqual(stale["state"], "needs_permission")
+            self.assertEqual(stale["last_read_at"], at)
+            (again,) = Registry(store).read([name])
+            self.assertEqual(again["state"], "connected")
+            self.assertEqual(self.entry(store, name)["state"], "connected")
+
+    def test_an_item_gone_upstream_stays_in_the_library(self) -> None:
+        """CAP-026 pins this: a post that drops out of a feed (its window rolled, or
+        it was deleted) is not removed from the library, and the read counts it
+        nowhere. `removed` is reported (CAP-036) but counts only what an agent asked
+        to forget, so it stays 0. Removing what vanished upstream, or counting it, is
+        a product decision; making one changes this test on purpose."""
+        url = "https://notes.example.com/feed"
+        self.feeds[url] = rss("first", "second", "third")
+        with Store() as store:
+            name = str(Registry(store).add(url, kind="feed")["name"])
+            self.assertEqual(store.source_counts()[name], 3)
+            self.feeds[url] = rss("first", "third")
+            (report,) = Registry(store).read([name])
+            self.assertEqual(
+                {k: report[k] for k in ("added", "updated", "unchanged", "removed")},
+                {"added": 0, "updated": 0, "unchanged": 2, "removed": 0},
+            )
+            self.assertEqual(store.source_counts()[name], 3)
+            self.assertEqual(len(store.search("second lesson")), 1)
+
+    def test_replacing_a_feed_reads_the_new_place_first(self) -> None:
+        a, b = "https://a.example.com/feed", "https://b.example.com/feed"
+        self.feeds[a] = rss("a1", "a2", "a3")
+        with Store() as store:
+            old = str(Registry(store).connect("blog", a)["name"])
+            # The new place can't be read: nothing about the old one changes.
+            with self.assertRaises(SourceError):
+                Registry(store).connect("blog", b, replacing=old)
+            self.assertEqual([e["name"] for e in owned(store)], [old])
+            self.assertEqual(set(store.setting("source_reads", {})), {old})
+            self.assertEqual(store.source_counts()[old], 3)
+            self.feeds[b] = rss("b1", "b2")
+            new = Registry(store).connect("blog", b, replacing=old)
+            self.assertEqual(new["imported"], 2)
+            self.assertEqual([e["name"] for e in owned(store)], [new["name"]])
+            self.assertEqual(set(store.setting("source_reads", {})), {new["name"]})
+            # Replacing keeps what the old feed brought in.
+            self.assertEqual(store.counts()["private"], 5)
+            self.assertEqual(store.source_counts()[old], 3)
+
+    def test_removing_a_source_drops_its_read_record(self) -> None:
+        with Store() as store:
+            name = str(Registry(store).add(str(self.folder()))["name"])
+            self.assertIn(name, store.setting("source_reads", {}))
+            Registry(store).remove(name, delete=False)
+            self.assertNotIn(name, store.setting("source_reads", {}))
+            self.assertNotIn(name, [e["name"] for e in Registry(store).entries()])
+            with self.assertRaisesRegex(SourceError, "unknown source"):
+                Registry(store).read([name])
 
 
 if __name__ == "__main__":

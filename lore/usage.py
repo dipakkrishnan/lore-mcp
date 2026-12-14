@@ -13,6 +13,7 @@ list (contracts/usage_events.json) before passing it on.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import sqlite3
@@ -30,6 +31,8 @@ NOTICED_SETTING = "telemetry_noticed"
 SENT_SETTING = "usage_sent"
 LOG_KEEP = 500
 TIMEOUT_SECONDS = 2.0
+# The name of the thread that posts events, so a test can wait for it alone.
+SENDER_THREAD = "lore-usage-send"
 
 CONNECTORS = (
     "obsidian",
@@ -221,20 +224,30 @@ def _send(event: dict[str, object]) -> None:
             "events": [event],
         }
     ).encode()
-    request = urllib.request.Request(
-        url,
-        data=body,
-        method="POST",
-        headers={"Content-Type": "application/json", "User-Agent": feedback.USER_AGENT},
-    )
+    try:
+        request = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": feedback.USER_AGENT,
+            },
+        )
+    except ValueError:
+        # An address urllib can't use (`not-a-url`) is no relay (XC-062).
+        return
 
     def post() -> None:
         try:
             with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS):
                 pass
-        except OSError:
+        # A host or port http.client refuses (InvalidURL) fails here, off the
+        # command thread; it is dropped like a dead relay, never printed.
+        except (OSError, ValueError, http.client.HTTPException):
             pass
 
     # Not a daemon: the command finishes its own work first, then waits at
-    # most TIMEOUT_SECONDS for this before the process exits.
-    threading.Thread(target=post).start()
+    # most TIMEOUT_SECONDS for this before the process exits. Named so a test
+    # can wait for this thread alone (XC-128).
+    threading.Thread(target=post, name=SENDER_THREAD).start()
