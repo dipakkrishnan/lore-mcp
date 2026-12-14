@@ -5,7 +5,7 @@ const { join } = require("node:path");
 const { test } = require("node:test");
 const { runInNewContext } = require("node:vm");
 
-const read = (/** @type {string} */ name) => readFileSync(join(__dirname, "..", "src", name), "utf8");
+const read = (/** @type {string} */ name) => readFileSync(join(__dirname, "..", "..", "src", name), "utf8");
 
 /** Minimal DOM node sufficient to exercise renderer classes and handlers without Electron. */
 function makeNode(tag = "div", className = "") {
@@ -60,7 +60,7 @@ function sliceBetween(/** @type {string} */ source, /** @type {string} */ startM
 
 test("BidPage: card property reflects match.bid.card, approved state links to bid URL, and approve() isolates bid id & recovers on failure", async () => {
   const source = read("renderer.js");
-  const { Inbox } = require("../src/inbox.js");
+  const { Inbox } = require("../../src/inbox.js");
   const bidPageSource = sliceBetween(source, "class BidPage {", "const bidPage = new BidPage();");
   /** @type {Array<{original: any, approve: boolean, candidate: any}>} */
   const decided = [];
@@ -306,6 +306,8 @@ test("dictation: seq cancellation stops offscreen mic leaks, guards transcriptio
 test("renderer & main contracts: quiet tasks guarded, reading row routes to automations, settle isolates bid drafts, enter waits for ready, allow shows afterConnect", () => {
   const renderer = read("renderer.js");
   const main = read("main.cjs");
+  // APP-267 moved the IPC handlers and the agent's callbacks out of main.cjs into ipc.cjs.
+  const ipc = read("ipc.cjs");
 
   // Bug 2: global keydown guards on composerVisible(), and all exit paths cancel dictation unconditionally.
   assert.match(renderer, /if \(recorder && composerVisible\(\) && \(event\.key === "Enter" \|\| event\.key === "Escape"\)\)/);
@@ -320,14 +322,17 @@ test("renderer & main contracts: quiet tasks guarded, reading row routes to auto
   assert.match(sliceBetween(renderer, "async function openTask(", "async function startOver("), /if \(QUIET_TASKS\.has\(kind\)\) return;/);
 
   // Bug 6: main agent:status exposes ready: Boolean(agent), enter() checks auth?.ready and sets welcomed in .then().
-  assert.match(main, /ipcMain\.handle\("agent:status", async \(\) => \(agent \? \{ \.\.\.\(await agent\.status\(\)\), ready: true \} : \{ credentials: \[\], ready: false \}\)\)/);
+  const statusHandler = sliceBetween(ipc, 'ipcMain.handle("agent:status"', 'ipcMain.handle("agent:prompt"');
+  assert.match(statusHandler, /\{ \.\.\.\(await agent\.status\(\)\), ready: true \} : \{ credentials: \[\], ready: false \}/);
+  assert.match(sliceBetween(ipc, 'ipcMain.handle("auth:login"', 'ipcMain.handle("usage:record"'), /\{ \.\.\.auth, ready: true \}/);
+  assert.match(sliceBetween(ipc, 'ipcMain.handle("auth:logout"', 'ipcMain.handle("search:query"'), /ready: true/);
   const enterBody = sliceBetween(renderer, "function enter()", "function opened()");
   assert.match(enterBody, /auth\?\.ready/);
   assert.match(enterBody, /\.then\(\(\) => \{ if \(!welcome\.hidden\) welcomed = true; \}\)/);
 
   // Bug 5 & 7: main watchBids emits changed on bids.changed, and read.judge calls newMemories.update(run).
   assert.match(main, /if \(fresh\.length \|\| bids\.changed\) emit\(\{ type: "changed" \}\);/);
-  assert.match(main, /await newMemories\.update\(run\);/);
+  assert.match(ipc, /await newMemories\.update\(run\);/);
 
   // Bug 8: AgentSetup.allow() appends afterConnect(app, who) after allowSignIn succeeds.
   const allowBody = sliceBetween(renderer, "allow(asking, app = asking.app, who = asking.name)", "steps(handed, first, installed)");

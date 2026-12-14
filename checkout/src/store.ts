@@ -34,8 +34,15 @@ export async function listing(origin: string, piece: string): Promise<Listing | 
   if (response.status === 404 || response.status === 410) return null;
   if (response.status >= 500 || response.status === 429) throw new StoreError(`Store answered ${response.status}`);
   if (!response.ok) return null;
+  // The timeout also covers the body, so read it where a stall or dropped connection is a StoreError, not a refusal.
+  let text: string;
   try {
-    const found: Listing = await response.json();
+    text = await response.text();
+  } catch (error) {
+    throw new StoreError(error instanceof Error ? error.message : String(error));
+  }
+  try {
+    const found = JSON.parse(text) as Listing | null;
     return found && found.id === piece ? found : null;
   } catch {
     return null;

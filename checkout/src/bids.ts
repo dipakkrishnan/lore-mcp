@@ -8,8 +8,11 @@ import { StripeError, boundStore, chargeBid, createCustomer, createSetupSession 
 
 export type Setup = { bid: string; question: string; customer: string | null; return_url: string };
 export type Charge = { bid: string; attempt: string; customer: string; payment_method: string; piece_url: string; usd_cents: number; question: string };
-/** `retry` means Stripe couldn't be reached and nothing was decided; the bid book sends the same attempt again. */
-export type Charged = { ok: true; payment_intent: string; account: string } | { ok: false; retry: true } | { ok: false; reason: string; message: string };
+/**
+ * `retry` means Stripe or the seller's store couldn't be reached and nothing was decided; the bid book sends the same
+ * attempt again. `uncharged` marks a retry that came before any charge was sent, so the book may give up on it.
+ */
+export type Charged = { ok: true; payment_intent: string; account: string } | { ok: false; retry: true; uncharged?: true } | { ok: false; reason: string; message: string };
 
 const BID = /^[a-z0-9]{10}$/;
 const CUSTOMER = /^cus_[A-Za-z0-9]+$/;
@@ -62,7 +65,7 @@ export class BidCards extends WorkerEntrypoint<Env> {
     try {
       found = await listing(target.origin, target.piece);
     } catch {
-      return { ok: false, retry: true };
+      return { ok: false, retry: true, uncharged: true };
     }
     if (!found || !ACCOUNT.test(found.stripe_account) || !keyFits(found, this.env)) return SELLER;
     let bound: string;
@@ -70,8 +73,9 @@ export class BidCards extends WorkerEntrypoint<Env> {
       // Only the seller can tie an account to a store, so a store can't name someone else's account.
       bound = await boundStore(this.env, found.stripe_account);
     } catch (error) {
-      if (error instanceof StripeError && error.status < 500 && error.status !== 429) return SELLER;
-      return { ok: false, retry: true };
+      // A 401/403 is Lore's own platform key failing (rotation, restriction), not the seller's fault.
+      if (error instanceof StripeError && error.status < 500 && ![401, 403, 429].includes(error.status)) return SELLER;
+      return { ok: false, retry: true, uncharged: true };
     }
     if (bound !== target.origin) return SELLER;
     try {

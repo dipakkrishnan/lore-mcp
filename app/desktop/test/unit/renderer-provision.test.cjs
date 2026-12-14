@@ -42,7 +42,7 @@ test("once setup finishes, the banner and the provisioning state clear and the w
   await h.idle();
   /** @type {HTMLButtonElement} */ (h.document.getElementById("welcome-retry")).click();
   await h.idle();
-  h.lore.answer("agentStatus", { credentials: [] });
+  h.lore.answer("agentStatus", { credentials: [], ready: true });
   h.lore.reset();
   h.lore.emit({ type: "progress", done: true });
   await h.idle();
@@ -54,7 +54,7 @@ test("once setup finishes, the banner and the provisioning state clear and the w
   assert.equal(welcome.hidden, false, "signed out, the welcome screen offers the sign-in");
 
   // Signed in, the same finish lands in the app.
-  h.lore.answer("agentStatus", { credentials: [{ providerId: "anthropic", type: "oauth" }] });
+  h.lore.answer("agentStatus", { credentials: [{ providerId: "anthropic", type: "oauth" }], ready: true });
   h.lore.emit({ type: "progress", done: true });
   await h.idle();
   assert.equal(h.document.body.dataset.state, "app");

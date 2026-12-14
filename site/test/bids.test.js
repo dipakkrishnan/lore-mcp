@@ -6,7 +6,7 @@ import { callbackAllowed } from "../src/bid-callback.js";
 import { readAnswer, readBid } from "../src/bid-input.js";
 import { CARD_TERMS } from "../src/bid-pages.js";
 import { BidDesk } from "../src/bid-routes.js";
-import { ACCEPT_MS, BidBook, HOURLY_CAP, LIFETIME_MS, statusOf } from "../src/bids.js";
+import { ACCEPT_MS, BidBook, HOURLY_CAP, LIFETIME_MS, STORE_RETRY_LIMIT_MS, statusOf } from "../src/bids.js";
 import worker from "../src/worker.js";
 
 const REGISTRY = { markets: [{ id: "rl-evals", name: "RL evals", tab: "AI" }], sellers: [] };
@@ -609,6 +609,23 @@ describe("a card on every person's bid (MON-054)", () => {
     expect(new Set((await charges()).map((c) => c.attempt)).size).toBe(1);
     expect((await shape(id)).status).toBe("paying");
     expect(await runInDurableObject(book(), (_instance, state) => state.storage.getAlarm())).not.toBeNull();
+  });
+
+  test("a seller store that never recovers is declined after a bounded retry, so the buyer can accept another answer", async () => {
+    const { id, cookie } = await cardedBid({}, "pm_store_down");
+    await answer(id);
+    await sendJson(`/b/${id}/accept`, "POST", { answer: 0 }, { cookie });
+    await runDurableObjectAlarm(book());
+    expect((await shape(id)).status).toBe("paying");
+    // Younger than the limit it keeps retrying; once the accepted answer is older than it, the seller is declined.
+    await runInDurableObject(book(), (_instance, state) => {
+      const old = new Date(Date.now() - STORE_RETRY_LIMIT_MS - 60_000).toISOString();
+      state.storage.sql.exec("UPDATE bid_events SET at = ? WHERE bid_id = ? AND type = 'accepted'", old, id);
+    });
+    await runDurableObjectAlarm(book());
+    const { events } = await book().find(id);
+    expect(events.at(-1)).toMatchObject({ type: "declined", data: { reason: "seller" } });
+    expect((await shape(id)).status).not.toBe("paying");
   });
 
   test("the rail refuses what isn't Stripe's shape or a bid nobody accepted", async () => {

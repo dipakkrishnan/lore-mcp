@@ -342,7 +342,8 @@ test("memoriesReady, for an agent's saves, keeps the judging of only the saves i
   const read = { name: "claude", label: "Claude", title: "Claude saved 2 things to Lore", added: 2, judge: SAVES, by: BY_AGENT };
   await cb.memoriesReady(/** @type {any} */ (read), /** @type {any} */ ({ memories: [{ id: 1, worth_selling: true, why: "specific" }, { id: 99, worth_selling: true, why: "made up" }] }), []);
   assert.deepEqual(judged.map((memories) => memories.map((/** @type {any} */ memory) => memory.id)), [[1]]);
-  assert.equal((await h.ipc.newMemories.runs()).length, 1);
+  // The judging only annotates a card the agent's saves are already on; it never puts up (or brings back) a card.
+  assert.equal((await h.ipc.newMemories.runs()).length, 0);
   assert.deepEqual(h.seen.emitted, [{ type: "changed" }, { type: "ready" }]);
   assert.deepEqual(h.seen.lore, [], "no sync: the agent's saves are in the store already");
 });
@@ -419,11 +420,13 @@ test("memoriesReady records 'Nothing new' for a routine of the owner's own that 
 
 test("every call that needs the agent is refused with one plain sentence before it exists, and goes through once it does", async () => {
   const h = harness();
-  for (const [channel, args] of /** @type {Array<[string, any[]]>} */ ([["agent:history", ["capture"]], ["agent:tasks", []], ["agent:restart", ["capture"]], ["auth:login", [{ providerId: "anthropic", type: "oauth" }]], ["auth:logout", ["anthropic"]]])) {
+  for (const [channel, args] of /** @type {Array<[string, any[]]>} */ ([["agent:history", ["capture"]], ["agent:tasks", []], ["agent:restart", ["capture"]], ["auth:login", [{ providerId: "anthropic", type: "oauth" }]]])) {
     assert.throws(() => h.call(channel, ...args), { message: NOT_READY }, channel);
   }
+  // Logout answers with the agent's state, so it is async and refuses by rejecting.
+  await assert.rejects(async () => h.call("auth:logout", "anthropic"), { message: NOT_READY });
   await assert.rejects(() => h.call("agent:prompt", { text: "hi", task: "capture" }), { message: NOT_READY });
-  assert.deepEqual(h.call("agent:status"), { credentials: [] });
+  assert.deepEqual(await h.call("agent:status"), { credentials: [], ready: false });
 
   const history = /** @type {string[]} */ ([]);
   h.state.agent = { history: (/** @type {string} */ task) => (history.push(task), ["turn"]) };

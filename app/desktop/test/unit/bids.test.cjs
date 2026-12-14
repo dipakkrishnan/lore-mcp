@@ -309,7 +309,7 @@ test("boardBid preserves card on board and matches, and BidWatch.changed tracks 
 });
 
 test("draftBidAnswer reads OpenAI final_answer blocks and surfaces API errors and expired sign-in", async () => {
-  const { draftBidAnswer } = await import("../src/agent.mjs");
+  const { draftBidAnswer } = await import("../../src/agent.mjs");
   const match = matched("k3v9q2m7xa", { question: "How do you stop reward hacking?" });
   const memory = /** @type {Memory} */ ({ id: 1, title: "Reward hacking", content: "Hash the tests.", project: "rl", source: "capture", source_path: "", status: "private", updated_at: "", sources: [] });
   const payload = JSON.stringify({ title: "Hash the tests", teaser: "Stopping reward hacking?", content: "Hash test files.", useful_if: "RL agents", not_useful_if: "no RL" });
@@ -354,21 +354,23 @@ test("draftBidAnswer reads OpenAI final_answer blocks and surfaces API errors an
 });
 
 test("concurrent stageBidAnswer calls serialize so neither clobbers the other", async () => {
-  const { candidates, stageBidAnswer } = require("../src/state.cjs");
-  const home = await mkdtemp(join(tmpdir(), "lore-desktop-"));
-  try {
-    const saved = await keepLibrary(home);
-    const [first, second] = saved;
-    const m1 = { ...matched("aaaaaaaaa1", { market: "rl-evals" }), memories: [{ id: first.id, title: "M1" }] };
-    const m2 = { ...matched("aaaaaaaaa2", { market: "pricing" }), memories: [{ id: second.id, title: "M2" }] };
-    const words = (/** @type {string} */ title) => ({ title, teaser: `Teaser ${title}`, content: `Content ${title}`, useful_if: "yes", not_useful_if: "no" });
-    await Promise.all([
-      stageBidAnswer(home, m1, words("Answer one")),
-      stageBidAnswer(home, m2, words("Answer two"))
-    ]);
-    const staged = await candidates(home);
-    assert.deepEqual(staged.map((draft) => draft.bid).sort(), ["aaaaaaaaa1", "aaaaaaaaa2"]);
-  } finally {
-    await rm(home, { recursive: true });
-  }
+  const { candidates, stageBidAnswer } = require("../../src/state.cjs");
+  // The CLI keeps the drafts it was last handed; a slow read-then-write would let the second call overwrite the first.
+  /** @type {unknown[]} */
+  let drafts = [];
+  fakeCli(async (args, { input }) => {
+    if (args.join(" ") === "publication candidates") {
+      const seen = drafts;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return json(seen);
+    }
+    if (args.join(" ") === "publication draft -") drafts = JSON.parse(/** @type {string} */ (input));
+    return undefined;
+  });
+  const m1 = { ...matched("aaaaaaaaa1", { market: "rl-evals" }), memories: [{ id: 1, title: "M1" }] };
+  const m2 = { ...matched("aaaaaaaaa2", { market: "pricing" }), memories: [{ id: 2, title: "M2" }] };
+  const words = (/** @type {string} */ title) => /** @type {BidDraft} */ ({ title, teaser: `Teaser ${title}`, content: `Content ${title}`, useful_if: "yes", not_useful_if: "no" });
+  await Promise.all([stageBidAnswer("/lore-home", m1, words("Answer one")), stageBidAnswer("/lore-home", m2, words("Answer two"))]);
+  const staged = await candidates("/lore-home");
+  assert.deepEqual(staged.map((draft) => draft.bid).sort(), ["aaaaaaaaa1", "aaaaaaaaa2"]);
 });

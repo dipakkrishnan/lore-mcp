@@ -9,6 +9,8 @@ export const LIFETIME_MS = 7 * 86_400_000;
 /** How long after the first answer a carded bid accepts it on its own, and how long a declined card has to be replaced. */
 export const ACCEPT_MS = 2 * 86_400_000;
 const RETRY_MS = 60_000;
+/** How long an accepted answer keeps being retried while the seller's store can't be reached, before the seller is declined. */
+export const STORE_RETRY_LIMIT_MS = 6 * 3_600_000;
 /** The real bound on new bids: the rate-limit bindings count per location, this counts once. */
 export const HOURLY_CAP = 100;
 const LIVE_SHOWN = 200;
@@ -276,7 +278,12 @@ export class BidBook extends DurableObject {
           question: current.bid.question
         });
         // Checkout says to try again when Stripe couldn't be reached; the same attempt id keeps it one charge.
-        if (result.retry) retry = true;
+        const gaveUp = result.retry && result.uncharged && now - Date.parse(paying(current.events).at) >= STORE_RETRY_LIMIT_MS;
+        if (gaveUp) {
+          // Nothing reached Stripe, so declining can't double-charge; the buyer can accept another answer.
+          this.sql.exec("INSERT INTO charges VALUES (?, ?, NULL, NULL)", seq, id);
+          this.#append(id, "declined", iso(Date.now()), { answer, reason: "seller", message: "The seller's store couldn't be reached." });
+        } else if (result.retry) retry = true;
         else {
           this.sql.exec("INSERT INTO charges VALUES (?, ?, ?, ?)", seq, id, result.ok ? result.payment_intent : null, result.ok ? result.account : null);
           if (!result.ok) this.#append(id, "declined", iso(Date.now()), { answer, reason: result.reason, message: result.message });

@@ -9,7 +9,7 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { load, emptySnapshot } = require("../../support/renderer-harness.cjs");
 
-const signedOut = { credentials: [] };
+const signedOut = { credentials: [], ready: true };
 /** @param {Partial<Snapshot["setup"]>} setup */
 const withSetup = (setup) => emptySnapshot({ setup: { ...emptySnapshot().setup, ...setup } });
 

@@ -172,10 +172,19 @@ describe("charging an accepted answer", () => {
   it("retries transient seller-store errors instead of refusing permanently, and bounds store fetches with a timeout", async () => {
     for (const options of [{ storeStatus: 503 }, { storeStatus: 429 }, { storeThrows: new TypeError("Network connection lost.") }, { storeThrows: new DOMException("Timed out", "TimeoutError") }]) {
       const sent = stripe(options);
-      expect(await exports.BidCards.charge(CHARGE)).toEqual({ ok: false, retry: true });
+      expect(await exports.BidCards.charge(CHARGE)).toEqual({ ok: false, retry: true, uncharged: true });
       expect(sent).toEqual([]);
       vi.restoreAllMocks();
     }
+    // The timeout also covers the body: a listing whose body stream fails is a store error, not a refusal.
+    const broken = new ReadableStream({ start: (controller) => controller.error(new TypeError("terminated")) });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      if (url.origin === STORE) return new Response(broken, { status: 200 });
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    expect(await exports.BidCards.charge(CHARGE)).toEqual({ ok: false, retry: true, uncharged: true });
+    vi.restoreAllMocks();
     const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
       if (url.origin === STORE) {
@@ -188,16 +197,16 @@ describe("charging an accepted answer", () => {
     expect(spy).toHaveBeenCalledTimes(1);
   });
 
-  it("treats a 4xx Connect account lookup as a seller refusal and a 5xx or 429 lookup as a retry", async () => {
-    for (const boundStatus of [403, 404]) {
+  it("treats a 4xx Connect account lookup as a seller refusal and a 5xx, 429 or platform-key 401/403 lookup as a retry", async () => {
+    for (const boundStatus of [404]) {
       const sent = stripe({ boundStatus });
       expect(await exports.BidCards.charge(CHARGE)).toMatchObject({ ok: false, reason: "seller" });
       expect(sent.filter((s) => s.url.includes("/v1/payment_"))).toEqual([]);
       vi.restoreAllMocks();
     }
-    for (const boundStatus of [429, 503]) {
+    for (const boundStatus of [401, 403, 429, 503]) {
       const sent = stripe({ boundStatus });
-      expect(await exports.BidCards.charge(CHARGE)).toEqual({ ok: false, retry: true });
+      expect(await exports.BidCards.charge(CHARGE)).toEqual({ ok: false, retry: true, uncharged: true });
       expect(sent.filter((s) => s.url.includes("/v1/payment_"))).toEqual([]);
       vi.restoreAllMocks();
     }
