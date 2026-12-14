@@ -3,13 +3,16 @@
  * `charge` pays an accepted answer as a direct charge on that answer's seller's own account.
  * What Stripe then confirms comes back through the webhook, never through these replies. */
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { ACCOUNT, PIECE, keyFits, listing, storeOrigin } from "./store.js";
+import { ACCOUNT, PIECE, keyFits, listing, storeOrigin, type Listing } from "./store.js";
 import { StripeError, boundStore, chargeBid, createCustomer, createSetupSession } from "./stripe.js";
 
 export type Setup = { bid: string; question: string; customer: string | null; return_url: string };
 export type Charge = { bid: string; attempt: string; customer: string; payment_method: string; piece_url: string; usd_cents: number; question: string };
-/** `retry` means Stripe couldn't be reached and nothing was decided; the bid book sends the same attempt again. */
-export type Charged = { ok: true; payment_intent: string; account: string } | { ok: false; retry: true } | { ok: false; reason: string; message: string };
+/**
+ * `retry` means Stripe or the seller's store couldn't be reached and nothing was decided; the bid book sends the same
+ * attempt again. `uncharged` marks a retry that came before any charge was sent, so the book may give up on it.
+ */
+export type Charged = { ok: true; payment_intent: string; account: string } | { ok: false; retry: true; uncharged?: true } | { ok: false; reason: string; message: string };
 
 const BID = /^[a-z0-9]{10}$/;
 const CUSTOMER = /^cus_[A-Za-z0-9]+$/;
@@ -58,11 +61,24 @@ export class BidCards extends WorkerEntrypoint<Env> {
     }
     const target = pieceOf(piece_url);
     if (!target) return refused("seller", "The answer isn't a piece that can be bought.");
-    const found = await listing(target.origin, target.piece);
+    let found: Listing | null;
+    try {
+      found = await listing(target.origin, target.piece);
+    } catch {
+      return { ok: false, retry: true, uncharged: true };
+    }
     if (!found || !ACCOUNT.test(found.stripe_account) || !keyFits(found, this.env)) return SELLER;
+    let bound: string;
     try {
       // Only the seller can tie an account to a store, so a store can't name someone else's account.
-      if ((await boundStore(this.env, found.stripe_account)) !== target.origin) return SELLER;
+      bound = await boundStore(this.env, found.stripe_account);
+    } catch (error) {
+      // A 401/403 is Lore's own platform key failing (rotation, restriction), not the seller's fault.
+      if (error instanceof StripeError && error.status < 500 && ![401, 403, 429].includes(error.status)) return SELLER;
+      return { ok: false, retry: true, uncharged: true };
+    }
+    if (bound !== target.origin) return SELLER;
+    try {
       const paid = await chargeBid(this.env, { attempt, account: found.stripe_account, customer, paymentMethod: payment_method, cents: usd_cents, bid, question, ...target });
       if (paid.status === "requires_action") return refused("authentication_required", "Your bank wants to confirm this payment.");
       if (!["succeeded", "processing"].includes(paid.status)) return refused(paid.status, "Your card couldn't be charged.");

@@ -68,8 +68,11 @@ function buyerPanel(bid, buyer) {
   const handle = bid.answers[bid.events.findLast((e) => e.type === "accepted")?.answer]?.handle;
   const says = [buyer.error && `<p class="error" role="alert">${escape(buyer.error)}</p>`];
   if (bid.status === "pending") says.push(`<p class="note">Your card isn't saved yet, so this bid isn't listed. Add it to open the bid.</p>${cardButton(bid, "Add your card")}`);
-  else if (buyer.problem) says.push(`<p class="error" role="alert">${escape(buyer.problem)} ${handle ? `@${escape(handle)} hasn't been paid. ` : ""}Update your card and we'll try again.</p>${cardButton(bid, "Update your card")}`);
-  else if (bid.status === "paying") says.push(`<p class="note">Charging your card${handle ? ` to pay @${escape(handle)}` : ""}. This page shows it once Stripe confirms.</p>`);
+  else if (buyer.problem && buyer.problemReason === "seller") {
+    says.push(`<p class="error" role="alert">${escape(buyer.problem)} ${handle ? `@${escape(handle)} couldn't be paid. ` : ""}Your card wasn't charged.${bid.status === "answered" ? " You can accept another answer." : ""}</p>`);
+  } else if (buyer.problem) {
+    says.push(`<p class="error" role="alert">${escape(buyer.problem)} ${handle ? `@${escape(handle)} hasn't been paid. ` : ""}Update your card and we'll try again.</p>${cardButton(bid, "Update your card")}`);
+  } else if (bid.status === "paying") says.push(`<p class="note">Charging your card${handle ? ` to pay @${escape(handle)}` : ""}. This page shows it once Stripe confirms.</p>`);
   else if (bid.status === "filled" && buyer.receipt) says.push(`<a class="go" href="${escape(buyer.receipt)}">Read the answer</a>`);
   else if (bid.status === "answered") says.push(`<p class="note">Accept the answer you want. If you don't choose, the first one is accepted 2 days after it came in.</p>`);
   says.push(`<p class="note">This is your bid. To manage it from another device, keep this private link: <code>${escape(`${SITE}/b/${bid.id}?key=${buyer.key}`)}</code></p>`);
@@ -78,8 +81,10 @@ function buyerPanel(bid, buyer) {
 
 /** /b/:id: the question, its amount, market and time left; a way to answer it or pass it on; the answers; and the history. The buyer also sees their own panel. */
 export function bidPage(bid, { markets, buyer = null, now = Date.now() }) {
-  const choosing = buyer && bid.status === "answered" && bid.card && !buyer.problem;
-  const answers = bid.answers.map((a, i) => (choosing ? acceptable(bid, a, i) : answer(a))).join("");
+  const sellerProblem = Boolean(buyer?.problem && buyer.problemReason === "seller");
+  const cardProblem = Boolean(buyer?.problem && !sellerProblem);
+  const choosing = Boolean(buyer && bid.status === "answered" && bid.card && !cardProblem);
+  const answers = bid.answers.map((a, i) => (choosing && (!sellerProblem || i !== buyer.problemAnswer) ? acceptable(bid, a, i) : answer(a))).join("");
   const left = timeLeft(bid, now);
   const market = bid.market === "unsorted" ? "" : marketName(markets, bid.market);
   const marketLink = markets.some((m) => m.id === bid.market) ? `<a href="/bids?market=${encodeURIComponent(bid.market)}">${escape(market)}</a>` : escape(market);

@@ -119,8 +119,10 @@ class BidMatchTest(LibraryCase):
         self.assertLessEqual(len(hacking["memories"]), bids.TOP)
         self.assertEqual(set(hacking["memories"][0]), {"id", "title"})
         self.assertEqual(
-            set(hacking["bid"]), {"id", "question", "usd", "market", "url", "expires"}
+            set(hacking["bid"]),
+            {"id", "question", "usd", "market", "url", "expires", "card"},
         )
+        self.assertIs(hacking["bid"]["card"], True)
         self.assertEqual(
             [m["score"] for m in found],
             sorted((m["score"] for m in found), reverse=True),
@@ -218,3 +220,30 @@ class BoundsTest(LibraryCase):
     def test_only_so_many_words_are_searched(self) -> None:
         words = " ".join(f"word{n}" for n in range(40))
         self.assertEqual(len(stems(words)), bids.TERMS_AT_MOST)
+
+    def test_card_is_preserved_and_bad_expires_or_nan_are_skipped(self) -> None:
+        valid = board()[0] | {"card": False}
+        bad_expires = board()[1] | {"expires": "not-a-date"}
+        naive_expires = board()[2] | {"expires": "2099-01-01T00:00:00"}
+        raw_board = (
+            '{"bids": ['
+            + json.dumps(bad_expires)
+            + ", "
+            + json.dumps(naive_expires)
+            + ", "
+            + json.dumps(board()[3]).replace('"usd": 30', '"usd": NaN')
+            + ", "
+            + json.dumps(board()[4]).replace('"usd": 15', '"usd": Infinity')
+            + ", "
+            + json.dumps(valid)
+            + "]}"
+        )
+        found = self.run_match(raw_board)
+        self.assertEqual([m["bid"]["id"] for m in found], [valid["id"]])
+        self.assertIs(found[0]["bid"]["card"], False)
+
+    def test_non_dict_board_or_non_list_bids_is_refused(self) -> None:
+        for sent in ("[]", '"nope"', "null", '{"bids": null}', '{"bids": "nope"}'):
+            with self.subTest(sent=sent), patch.object(sys, "stdin", StringIO(sent)):
+                with self.assertRaises(ValueError):
+                    cli.bids_match()

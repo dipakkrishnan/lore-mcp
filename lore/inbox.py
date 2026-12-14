@@ -269,7 +269,7 @@ class Inbox:
         """A new key for the same agent, so its memories keep their provenance."""
         _, token, hashed = self._token(agent)
         rows = self._run(
-            f"UPDATE agents SET token_hash = {_quote(hashed)} "
+            f"{SCHEMA}UPDATE agents SET token_hash = {_quote(hashed)} "
             f"WHERE id = {_quote(agent)} AND revoked_at IS NULL;\n"
             f"{AGENTS} WHERE a.id = {_quote(agent)} AND a.revoked_at IS NULL;",
             "making a new key failed",
@@ -280,7 +280,7 @@ class Inbox:
 
     def revoke(self, agent: str) -> None:
         self._run(
-            f"UPDATE agents SET revoked_at = coalesce(revoked_at, {_quote(_now())}) "
+            f"{SCHEMA}UPDATE agents SET revoked_at = coalesce(revoked_at, {_quote(_now())}) "
             f"WHERE id = {_quote(agent)};",
             "disconnecting the agent failed",
         )
@@ -288,7 +288,7 @@ class Inbox:
     def agents(self) -> list[Agent]:
         return [
             Agent.model_validate(row)
-            for row in self._run(f"{AGENTS};", "reading your agents failed")
+            for row in self._run(f"{SCHEMA}{AGENTS};", "reading your agents failed")
         ]
 
     def waiting(self) -> tuple[dict[str, int], list[SignIn]]:
@@ -345,15 +345,17 @@ class Inbox:
         """Drop the payloads the library now holds. Only the version collected goes:
         a save made since then waits for the next collection."""
         now = _quote(_now())
-        self._run(
-            "".join(
-                "UPDATE inbox SET state = CASE state WHEN 'forgotten' THEN 'forgotten' "
-                f"ELSE 'received' END, sealed = NULL, received_at = {now} "
-                f"WHERE id = {_quote(item.id)} AND saved_at = {_quote(item.saved_at)};\n"
-                for item in items
-            ),
-            "confirming saves failed",
-        )
+        for start in range(0, len(items), PAGE):
+            batch = items[start : start + PAGE]
+            self._run(
+                "".join(
+                    "UPDATE inbox SET state = CASE state WHEN 'forgotten' THEN 'forgotten' "
+                    f"ELSE 'received' END, sealed = NULL, received_at = {now} "
+                    f"WHERE id = {_quote(item.id)} AND saved_at = {_quote(item.saved_at)};\n"
+                    for item in batch
+                ),
+                "confirming saves failed",
+            )
 
     @classmethod
     def unseal(cls, private_key: str, item_id: str, sealed: str) -> bytes:

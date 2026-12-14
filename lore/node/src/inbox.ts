@@ -179,19 +179,19 @@ export class Inbox {
     let waiting = await this.waiting();
     const planned = keyed.map(({ write, fresh, key, hash }) => {
       const previous = held.get(hash) ?? null;
-      const dropped = !write.save && previous !== null && !received.has(hash);
+      const drop = !write.save && previous !== null && !received.has(hash);
       const id = previous ?? fresh;
-      held.set(hash, dropped ? null : id);
-      waiting += (dropped ? 0 : 1) - (previous ? 1 : 0);
+      held.set(hash, drop ? null : id);
+      waiting += (drop ? 0 : 1) - (previous ? 1 : 0);
       const { title, content, topic = null, kind = null, occurred_at = null } = write.save ?? {};
-      const plaintext = dropped ? null : JSON.stringify(write.save ? { title, content, topic, kind, key, occurred_at } : { key, forget: true });
-      return { id, key, hash, state: write.save ? "waiting" : "forgotten", plaintext, replaced: previous !== null };
+      const plaintext = JSON.stringify(write.save ? { title, content, topic, kind, key, occurred_at } : { key, forget: true });
+      return { id, key, hash, state: write.save ? "waiting" : "forgotten", plaintext, drop, replaced: previous !== null };
     });
     if (waiting > LIMITS.waiting) {
       return { error: `the store is at its limit of ${LIMITS.waiting.toLocaleString("en-US")} waiting items until the owner's Mac collects them` };
     }
 
-    const sealed = await Promise.all(planned.map(async ({ id, plaintext }) => (plaintext === null ? null : seal(owner.publicKey, id, plaintext))));
+    const sealed = await Promise.all(planned.map(({ id, plaintext }) => seal(owner.publicKey, id, plaintext)));
     const saves = writes.filter((write) => write.save).length;
     const statements = [
       // The key this call was let in with must still be the agent's, inside the batch: a write already under way when
@@ -210,11 +210,17 @@ export class Inbox {
           )
           .bind(this.agent.id, window.span, at, writes.length, iso(time - window.size))
       ),
-      ...planned.map(({ id, hash, state }, index) =>
+      ...planned.map(({ id, hash, state, drop }, index) =>
         db
           .prepare(
-            "INSERT INTO inbox (id, agent, key_hash, state, sealed, saved_at) VALUES (?, ?, ?, ?, ?, ?) " +
-              "ON CONFLICT (id) DO UPDATE SET state = excluded.state, sealed = excluded.sealed, saved_at = excluded.saved_at"
+            drop
+              ? "INSERT INTO inbox (id, agent, key_hash, state, sealed, saved_at, received_at) VALUES (?, ?, ?, ?, ?, ?, NULL) " +
+                  "ON CONFLICT (id) DO UPDATE SET state = excluded.state, " +
+                  "sealed = CASE WHEN inbox.state = 'waiting' AND inbox.sealed IS NOT NULL " +
+                  "AND NOT EXISTS (SELECT 1 FROM inbox r WHERE r.agent = excluded.agent AND r.key_hash = excluded.key_hash AND r.state = 'received') " +
+                  "THEN NULL ELSE excluded.sealed END, saved_at = excluded.saved_at, received_at = NULL"
+              : "INSERT INTO inbox (id, agent, key_hash, state, sealed, saved_at, received_at) VALUES (?, ?, ?, ?, ?, ?, NULL) " +
+                  "ON CONFLICT (id) DO UPDATE SET state = excluded.state, sealed = excluded.sealed, saved_at = excluded.saved_at, received_at = NULL"
           )
           .bind(id, this.agent.id, hash, state, sealed[index], at)
       ),

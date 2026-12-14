@@ -13,6 +13,7 @@ const SCHEMA = [
 ];
 const NONCE = /^[A-Za-z0-9_-]{22,64}$/;
 const KEY = /^[A-Za-z0-9_-]{43}$/;
+const SIGNATURE = /^[A-Za-z0-9_-]{86}$/;
 
 export type Refusal = { status: number; error: string };
 
@@ -69,8 +70,10 @@ export class Owner {
     const unsigned = { status: 401, error: "this request isn't signed by the store's owner" };
     const time = request.headers.get("lore-time") ?? "";
     const nonce = request.headers.get("lore-nonce") ?? "";
-    const signature = fromB64url(request.headers.get("lore-signature") ?? "");
-    if (!/^\d{13}$/.test(time) || !NONCE.test(nonce) || signature.length !== 64) return unsigned;
+    const rawSignature = request.headers.get("lore-signature") ?? "";
+    if (!/^\d{13}$/.test(time) || !NONCE.test(nonce) || !SIGNATURE.test(rawSignature)) return unsigned;
+    const signature = fromB64url(rawSignature);
+    if (signature.length !== 64) return unsigned;
     const now = Date.now();
     if (Math.abs(now - Number(time)) > SKEW_MS) return { status: 401, error: "this request's time is too far from now; check the Mac's clock" };
     const message = await signed(request.method, new URL(request.url), time, nonce, body);

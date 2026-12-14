@@ -1856,6 +1856,7 @@ class AgentReader(Reader):
 
     @cached_property
     def waiting(self) -> list[Opened] | None:
+        # `Inbox.items` follows its own `(saved_at, id)` cursor, bounded by `PAGES`.
         try:
             sealed = self.inbox.items(self.source.locator)
         except InboxError:

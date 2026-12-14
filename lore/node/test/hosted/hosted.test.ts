@@ -226,6 +226,19 @@ describe("the owner's signed requests", () => {
     expect(response.status).toBe(413);
     await response.text();
   });
+
+  it("returns 401 rather than 500 on a malformed base64url signature header", async () => {
+    const mac = await Mac.claimed();
+    const body = JSON.stringify({ sql: "SELECT 1;" });
+    for (const badSignature of ["!!!not-base64!!!", "a", `${"x".repeat(86)}=`]) {
+      const request = await mac.signedRequest("/owner/sql", body);
+      const headers = new Headers(request.headers);
+      headers.set("lore-signature", badSignature);
+      const response = await hostedFetch(new Request(request.url, { method: "POST", headers, body }));
+      expect(response.status).toBe(401);
+      await response.text();
+    }
+  });
 });
 
 describe("an agent saving to a hosted store", () => {
@@ -351,6 +364,9 @@ describe("the sign-in key store", () => {
       expect(second.keys.map((key) => key.name)).toEqual(["grant:a:2"]);
       expect(second.keys[0].expiration).toBeGreaterThan(Date.now() / 1000);
       expect(second.list_complete).toBe(true);
+      const all = await kv.list({ prefix: null, cursor: null });
+      expect(all.keys.map((key) => key.name)).toEqual(["grant:a:1", "grant:a:2", "grant:b:1"]);
+      expect(all.list_complete).toBe(true);
       await kv.delete("grant:a:1");
       expect(await kv.get("grant:a:1")).toBeNull();
     });

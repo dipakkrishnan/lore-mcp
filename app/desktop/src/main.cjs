@@ -164,8 +164,8 @@ function watchBids() {
       const [only] = fresh.length === 1 ? fresh : [];
       for (const words of bidNews(fresh)) sales.notify(words, () => reveal({ type: "show", view: "inbox", ...(only ? { bid: only.bid.id } : {}) }));
       // Remembered only once the banners are up: one that failed is announced on the next look.
-      await bids.announced(fresh.map((match) => match.bid.id));
-      if (fresh.length) emit({ type: "changed" });
+      if (fresh.length) await bids.announced(fresh.map((match) => match.bid.id));
+      if (fresh.length || bids.changed) emit({ type: "changed" });
     } catch (error) {
       // Offline, or the board is down: the next look tries again.
       console.error("Lore could not read the bids board:", error);

@@ -11,7 +11,7 @@ import re
 from datetime import datetime, timezone
 from itertools import pairwise
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .store import BID_ID, Store
 
@@ -66,7 +66,7 @@ YEAR = re.compile(r"(19|20)\d\d")
 class OpenBid(BaseModel):
     """A bid as `/bids.json` shows it (contracts/bids.md); the rest of its fields are not needed here."""
 
-    model_config = ConfigDict(extra="ignore", frozen=True)
+    model_config = ConfigDict(extra="ignore", frozen=True, allow_inf_nan=False)
 
     id: str = Field(pattern=BID_ID, min_length=10)
     question: str = Field(min_length=1, max_length=QUESTION_AT_MOST)
@@ -75,6 +75,14 @@ class OpenBid(BaseModel):
     url: str = ""
     status: str = "open"
     expires: str
+    card: bool = True
+
+    @field_validator("expires")
+    @classmethod
+    def valid_expires(cls, value: str) -> str:
+        if datetime.fromisoformat(value.replace("Z", "+00:00")).tzinfo is None:
+            raise ValueError("expires must include a timezone")
+        return value
 
     def live(self, now: datetime) -> bool:
         """Still taking answers: open or answered, and inside its week."""
@@ -165,7 +173,7 @@ class BidMatcher:
         ]
         return {
             "bid": bid.model_dump(
-                include={"id", "question", "usd", "market", "url", "expires"}
+                include={"id", "question", "usd", "market", "url", "expires", "card"}
             ),
             "memories": [{"id": memory.id, "title": memory.title} for memory in picked],
             "score": round(best, 3),

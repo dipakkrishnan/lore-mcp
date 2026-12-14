@@ -39,7 +39,7 @@ test("boot() signs in and the first load() issues the nine reads, then marks the
 
 test("boot() with nobody signed in shows the welcome screen and says what is sent", async () => {
   const h = load();
-  h.lore.answer("agentStatus", { credentials: [] });
+  h.lore.answer("agentStatus", { credentials: [], ready: true });
   h.boot();
   await h.idle();
   assert.equal(h.document.body.dataset.state, "welcome");

@@ -166,7 +166,7 @@ test("signing out drops every notice told this sign-in, and a write queued behin
   assert.equal(noticesSaying(w, USAGE).length, 1, "the Inbox says both");
   assert.equal(w.lore.callsTo("noticedRoutines").length, 1);
   assert.equal(noticedWrites(w), 0, "the usage write waits its turn");
-  w.set("auth", { credentials: [] });
+  w.set("auth", { credentials: [], ready: true });
   w.call("enter");
   await w.idle();
   assert.equal(w.document.body.dataset.state, "welcome");

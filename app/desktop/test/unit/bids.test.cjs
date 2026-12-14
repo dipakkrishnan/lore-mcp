@@ -281,3 +281,96 @@ test("a stranger's question can't pull in other memories or any tool, and the ap
   const garbled = { ...models, completeSimple: async () => ({ content: [{ type: "text", text: "Sure! Running lore search now." }], usage: { cost: { total: 0 } } }) };
   assert.equal(await draftBidAnswer(/** @type {never} */ (garbled), match, [hacking]), null);
 });
+
+test("boardBid preserves card on board and matches, and BidWatch.changed tracks board updates even with zero matches", async () => {
+  const { world, watch, done } = await watching();
+  try {
+    world.board = { bids: [{ ...listed("aaaaaaaaa1"), card: true }, { ...listed("aaaaaaaaa2"), card: false }, listed("aaaaaaaaa3")] };
+    world.found = [];
+    assert.deepEqual(await watch.check(), []);
+    assert.equal(watch.changed, true, "first board read with 0 matches still marks changed");
+    assert.deepEqual((await watch.board()).map((bid) => [bid.id, bid.card]), [
+      ["aaaaaaaaa1", true],
+      ["aaaaaaaaa2", false],
+      ["aaaaaaaaa3", undefined]
+    ]);
+
+    assert.deepEqual(await watch.check(), []);
+    assert.equal(watch.changed, false, "unchanged board with 0 matches is not marked changed");
+
+    // Matcher omits card (like lore bids match); BidWatch carries card from the board onto the match.
+    world.found = [matched("aaaaaaaaa2")];
+    assert.equal((await watch.check()).length, 1);
+    assert.equal(watch.changed, true);
+    assert.equal((await watch.find("aaaaaaaaa2"))?.bid.card, false);
+  } finally {
+    await done();
+  }
+});
+
+test("draftBidAnswer reads OpenAI final_answer blocks and surfaces API errors and expired sign-in", async () => {
+  const { draftBidAnswer } = await import("../../src/agent.mjs");
+  const match = matched("k3v9q2m7xa", { question: "How do you stop reward hacking?" });
+  const memory = /** @type {Memory} */ ({ id: 1, title: "Reward hacking", content: "Hash the tests.", project: "rl", source: "capture", source_path: "", status: "private", updated_at: "", sources: [] });
+  const payload = JSON.stringify({ title: "Hash the tests", teaser: "Stopping reward hacking?", content: "Hash test files.", useful_if: "RL agents", not_useful_if: "no RL" });
+
+  const codex = {
+    getAvailable: async () => [{ provider: "openai-codex", id: "gpt-5.6-luna" }],
+    completeSimple: async () => ({
+      stopReason: "stop",
+      content: [
+        { type: "thinking", thinking: "hmm" },
+        { type: "text", text: "Let me look at the memories first.", textSignature: JSON.stringify({ phase: "commentary" }) },
+        { type: "text", text: payload, textSignature: JSON.stringify({ phase: "final_answer" }) }
+      ],
+      usage: { cost: { total: 0 } }
+    })
+  };
+  const drafted = await draftBidAnswer(/** @type {never} */ (codex), match, [memory]);
+  assert.equal(drafted?.title, "Hash the tests");
+
+  const failed = {
+    ...codex,
+    completeSimple: async () => ({ stopReason: "error", errorMessage: "rate limited", content: [], usage: { cost: { total: 0 } } })
+  };
+  await assert.rejects(draftBidAnswer(/** @type {never} */ (failed), match, [memory]), /Lore's model did not answer/);
+
+  const aborted = {
+    ...codex,
+    completeSimple: async () => ({ stopReason: "aborted", content: [], usage: { cost: { total: 0 } } })
+  };
+  await assert.rejects(draftBidAnswer(/** @type {never} */ (aborted), match, [memory]), /Lore's model did not answer/);
+
+  const expired = {
+    ...codex,
+    completeSimple: async () => ({
+      stopReason: "error",
+      errorMessage: "OAuth refresh failed for openai-codex: invalid_grant",
+      content: [],
+      usage: { cost: { total: 0 } }
+    })
+  };
+  await assert.rejects(draftBidAnswer(/** @type {never} */ (expired), match, [memory]), /Your ChatGPT sign-in expired/);
+});
+
+test("concurrent stageBidAnswer calls serialize so neither clobbers the other", async () => {
+  const { candidates, stageBidAnswer } = require("../../src/state.cjs");
+  // The CLI keeps the drafts it was last handed; a slow read-then-write would let the second call overwrite the first.
+  /** @type {unknown[]} */
+  let drafts = [];
+  fakeCli(async (args, { input }) => {
+    if (args.join(" ") === "publication candidates") {
+      const seen = drafts;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return json(seen);
+    }
+    if (args.join(" ") === "publication draft -") drafts = JSON.parse(/** @type {string} */ (input));
+    return undefined;
+  });
+  const m1 = { ...matched("aaaaaaaaa1", { market: "rl-evals" }), memories: [{ id: 1, title: "M1" }] };
+  const m2 = { ...matched("aaaaaaaaa2", { market: "pricing" }), memories: [{ id: 2, title: "M2" }] };
+  const words = (/** @type {string} */ title) => /** @type {BidDraft} */ ({ title, teaser: `Teaser ${title}`, content: `Content ${title}`, useful_if: "yes", not_useful_if: "no" });
+  await Promise.all([stageBidAnswer("/lore-home", m1, words("Answer one")), stageBidAnswer("/lore-home", m2, words("Answer two"))]);
+  const staged = await candidates("/lore-home");
+  assert.deepEqual(staged.map((draft) => draft.bid).sort(), ["aaaaaaaaa1", "aaaaaaaaa2"]);
+});
