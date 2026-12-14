@@ -50,7 +50,7 @@ from pydantic import (
 from pydantic.dataclasses import dataclass
 
 from . import __version__, usage
-from .inbox import PAGE, AgentApp, Forget, Inbox, InboxError, Opened
+from .inbox import AgentApp, Forget, Inbox, InboxError, Opened
 from .paths import claude_home, codex_home, home, obsidian_home
 from .signin import Keychain, Loopback
 from .store import Contributor, Memory, Store
@@ -1854,20 +1854,11 @@ class AgentReader(Reader):
     def trouble(self) -> str:
         return "can't reach your store"
 
-    # Cap pages so a misbehaving store can't spin forever (the node caps waiting at 2,000).
-    max_pages = 20
-
     @cached_property
     def waiting(self) -> list[Opened] | None:
-        sealed = []
-        after: tuple[str, str] | None = None
+        # `Inbox.items` follows its own `(saved_at, id)` cursor, bounded by `PAGES`.
         try:
-            for _ in range(self.max_pages):
-                page = self.inbox.items(self.source.locator, after=after)
-                sealed.extend(page)
-                if len(page) < PAGE:
-                    break
-                after = (page[-1].saved_at, page[-1].id)
+            sealed = self.inbox.items(self.source.locator)
         except InboxError:
             self.failure = State.UNREACHABLE
             return None

@@ -174,14 +174,8 @@ class OwnerSideTest(NodeCase):
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 rows,
             )
-        first = inbox.items(agent)
-        self.assertEqual(len(first), 200)
-        second = inbox.items(agent, after=(first[-1].saved_at, first[-1].id))
-        self.assertEqual(len(second), 5)
-        self.assertEqual(
-            inbox.items(agent, after=(second[-1].saved_at, second[-1].id)), []
-        )
-        seen = [item.id for item in first + second]
+        # One call follows the cursor across the 200-item page boundary and the tie.
+        seen = [item.id for item in inbox.items(agent)]
         self.assertEqual(len(seen), 205)
         self.assertEqual(len(set(seen)), 205)
 
